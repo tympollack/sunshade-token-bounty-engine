@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { describe, it, expect, vi } from 'vitest';
 import { BountyEngineClient } from '../src/client/bountyEngineClient';
 
@@ -189,5 +190,45 @@ describe('BountyEngineClient SDK Tests', () => {
         }),
       })
     );
+  });
+
+  it('signs cross-app gateway debit requests with timestamped HMAC headers', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true, updated_balance: 9000 }),
+    });
+
+    const client = new BountyEngineClient({
+      baseUrl: 'http://localhost:4000',
+      apiKey: 'internal-engine-key',
+      gatewayAppId: 'makerverse',
+      gatewayApiKey: 'tk_live_app_makerverse_test_key',
+      gatewayHmacSecret: 'gateway-hmac-secret',
+      fetchFn: mockFetch as any,
+    });
+
+    await client.debitGatewayTokens({
+      user_id: '11111111-1111-4111-8111-111111111111',
+      amount_bigint: 1000,
+      operation_type: 'game_event_debit',
+      idempotency_key: 'evt-1',
+    });
+
+    const [url, init] = mockFetch.mock.calls[0] as any[];
+    expect(url).toBe('http://localhost:4000/api/v1/gateway/tokens/debit');
+    expect(init.headers.Authorization).toBe('Bearer tk_live_app_makerverse_test_key');
+    expect(init.headers['x-sunshade-timestamp']).toMatch(/^\d+$/);
+
+    const rawBody = String(init.body);
+    const expectedSignature = createHmac('sha256', 'gateway-hmac-secret')
+      .update(`${init.headers['x-sunshade-timestamp']}.${rawBody}`, 'utf8')
+      .digest('hex');
+    expect(init.headers['x-sunshade-signature']).toBe(`sha256=${expectedSignature}`);
+    expect(JSON.parse(rawBody)).toMatchObject({
+      app_id: 'makerverse',
+      amount_bigint: 1000,
+      operation_type: 'game_event_debit',
+      idempotency_key: 'evt-1',
+    });
   });
 });

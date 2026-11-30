@@ -100,10 +100,30 @@ Burn utility tokens for ecosystem services (Makerverse listing fees, Cozy decora
 }
 ```
 
-### 7. `GET /api/v1/wallets/:userId`
+### 7. `POST /api/v1/gateway/tokens/debit` and `/credit`
+High-frequency cross-app utility-token mutations for Makerverse, Cozy, and game services. These endpoints are mounted separately from the internal engine API key and require:
+
+- `Authorization: Bearer tk_live_app_...`
+- `x-sunshade-timestamp: <unix-seconds>` within a 60-second replay window
+- `x-sunshade-signature: sha256=<hex-hmac>` where the HMAC input is `<unix-seconds>.<raw-json-body>`
+
+Payload:
+```json
+{
+  "user_id": "11111111-1111-4111-8111-111111111111",
+  "amount_bigint": 5000,
+  "operation_type": "game_event_debit",
+  "idempotency_key": "game-event-001",
+  "app_id": "makerverse"
+}
+```
+
+The server invokes the atomic `public.mutate_user_tokens` PostgreSQL RPC, which serializes wallet mutations with an advisory transaction lock and returns the current balance without re-applying duplicate idempotency keys. Idempotency keys are scoped by user, token class, and `app_id`. Ledger-reserved metadata keys (`idempotency_key`, `work_item_id`, `stream`, `target_pool`, and `checkpoint_hash`) are rejected. The required database migration is `sunshade-db-platform/supabase/migrations/20261108000006_atomic_token_mutations.sql`; it must be deployed before enabling these routes.
+
+### 8. `GET /api/v1/wallets/:userId`
 Consolidated wallet balance, career prestige cap, and tax compliance status.
 
-### 8. `POST /api/v1/escrow/waterfall`
+### 9. `POST /api/v1/escrow/waterfall`
 Calculate monthly B2B revenue waterfall for PayPal cash-out requests.
 
 ---
@@ -133,5 +153,20 @@ const { capacity } = await client.claimBounty({
 // Mint verified task
 const result = await client.mintEfficiencyYield({
   item: completedWorkItem,
+});
+
+// Cross-app gateway debit/credit calls sign the timestamped raw body automatically
+const gatewayClient = new BountyEngineClient({
+  baseUrl: process.env.BOUNTY_ENGINE_URL || 'http://localhost:4000',
+  gatewayAppId: 'makerverse',
+  gatewayApiKey: process.env.MAKERVERSE_GATEWAY_API_KEY,
+  gatewayHmacSecret: process.env.MAKERVERSE_GATEWAY_HMAC_SECRET,
+});
+
+const debit = await gatewayClient.debitGatewayTokens({
+  user_id: userId,
+  amount_bigint: 5000,
+  operation_type: 'game_event_debit',
+  idempotency_key: 'game-event-001',
 });
 ```

@@ -151,6 +151,30 @@ export interface UtilityBurnResult {
   walletState?: UserTokenWallet;
 }
 
+export type GatewayTokenMutationDirection = 'debit' | 'credit';
+
+export interface GatewayTokenMutationRequest {
+  user_id: string;
+  amount_bigint: number | string;
+  operation_type: string;
+  idempotency_key: string;
+  app_id: string;
+  metadata?: Record<string, any>;
+}
+
+export interface GatewayTokenMutationResult {
+  success: boolean;
+  user_id: string;
+  app_id: string;
+  token_class: TokenClass;
+  direction: GatewayTokenMutationDirection;
+  amount_bigint: number;
+  operation_type: string;
+  idempotency_key: string;
+  updated_balance: number;
+  server_timestamp: string;
+}
+
 export interface UserTokenWallet {
   user_id: string;
   utility_balance: number;
