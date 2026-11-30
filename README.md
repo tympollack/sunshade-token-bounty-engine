@@ -118,7 +118,7 @@ Payload:
 }
 ```
 
-The server invokes the atomic `public.mutate_user_tokens` PostgreSQL RPC, which serializes wallet mutations with an advisory transaction lock and returns the current balance without re-applying duplicate idempotency keys. Idempotency keys are scoped by user, token class, and `app_id`. Ledger-reserved metadata keys (`idempotency_key`, `work_item_id`, `stream`, `target_pool`, and `checkpoint_hash`) are rejected. The required database migration is `sunshade-db-platform/supabase/migrations/20261108000006_atomic_token_mutations.sql`; it must be deployed before enabling these routes.
+The server invokes the atomic `public.mutate_user_tokens` PostgreSQL RPC, which serializes wallet mutations with an advisory transaction lock and returns the current balance without re-applying duplicate idempotency keys. Idempotency keys are scoped by user, token class, and `app_id`. Ledger-reserved metadata keys (`idempotency_key`, `work_item_id`, `stream`, `target_pool`, and `checkpoint_hash`) are rejected. The required database migration is `sunshade-db-platform/supabase/migrations/20261130143000_atomic_token_mutations.sql`; it must be deployed before enabling these routes.
 
 ### 8. `GET /api/v1/wallets/:userId`
 Consolidated wallet balance, career prestige cap, and tax compliance status.
