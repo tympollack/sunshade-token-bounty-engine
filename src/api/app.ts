@@ -21,9 +21,19 @@ export function createApp(options?: CreateAppOptions): Express {
   const gateway = options?.gateway || new LedgerGateway();
 
   app.use(cors());
+  app.use('/api/v1/gateway/tokens', (req, res, next) => {
+    const contentEncoding = String(req.headers['content-encoding'] || 'identity').toLowerCase();
+    if (contentEncoding !== 'identity') {
+      res.status(415).json({
+        success: false,
+        error: 'Gateway token mutation requests must send an uncompressed JSON body.',
+      });
+      return;
+    }
+    next();
+  });
   app.use(
     express.json({
-      inflate: false,
       verify: (req, _res, buf) => {
         (req as any).rawBody = buf;
       },
