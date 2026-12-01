@@ -1,6 +1,6 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from './supabaseClient';
-import type { UserTokenWallet, HubTokenLedgerEntry } from '../types';
+import type { UserTokenWallet, HubTokenLedgerEntry, TokenClass } from '../types';
 
 export class DatabaseError extends Error {
   code?: string;
@@ -173,6 +173,43 @@ export class LedgerGateway {
     }
 
     return data as UserTokenWallet;
+  }
+
+  /**
+   * Atomically mutates a token balance through the advisory-lock-protected database RPC.
+   * The RPC serializes concurrent mutations per user and enforces idempotency keys in the ledger.
+   */
+  async mutateUserTokens(
+    userId: string,
+    tokenClass: TokenClass,
+    delta: number,
+    operationType: string,
+    idempotencyKey: string,
+    metadata: Record<string, any> = {}
+  ): Promise<number> {
+    const { data, error } = await this.client.rpc('mutate_user_tokens', {
+      p_user_id: userId,
+      p_token_class: tokenClass,
+      p_delta_bigint: delta,
+      p_operation_type: operationType,
+      p_idempotency_key: idempotencyKey,
+      p_metadata: metadata,
+    });
+
+    if (error) {
+      throw new DatabaseError(`Failed to mutate ${tokenClass} balance for user ${userId}: ${error.message}`, error);
+    }
+
+    if (data === null || data === undefined) {
+      throw new Error(`No balance returned from mutate_user_tokens for user ${userId}.`);
+    }
+
+    const updatedBalance = typeof data === 'number' ? data : Number(data);
+    if (!Number.isSafeInteger(updatedBalance)) {
+      throw new Error(`Unexpected non-integer balance returned from mutate_user_tokens for user ${userId}.`);
+    }
+
+    return updatedBalance;
   }
 
   /**

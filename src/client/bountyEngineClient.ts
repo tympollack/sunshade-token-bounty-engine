@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import type {
   PricingQuote,
   CapacityCheckResult,
@@ -8,13 +9,24 @@ import type {
   EscrowWaterfallResult,
   WorkItemRecord,
   EscrowWaterfallClaim,
+  GatewayTokenMutationRequest,
+  GatewayTokenMutationResult,
 } from '../types';
+
+export interface GatewayTokenMutationOptions extends Omit<GatewayTokenMutationRequest, 'app_id'> {
+  app_id?: string;
+  gatewayApiKey?: string;
+  gatewayHmacSecret?: string;
+}
 
 export interface BountyEngineClientOptions {
   baseUrl: string;
   apiKey?: string;
   adminKey?: string;
   userId?: string;
+  gatewayAppId?: string;
+  gatewayApiKey?: string;
+  gatewayHmacSecret?: string;
   fetchFn?: typeof fetch;
 }
 
@@ -23,6 +35,9 @@ export class BountyEngineClient {
   private apiKey?: string;
   private adminKey?: string;
   private userId?: string;
+  private gatewayAppId?: string;
+  private gatewayApiKey?: string;
+  private gatewayHmacSecret?: string;
   private fetchFn: typeof fetch;
 
   constructor(options: BountyEngineClientOptions) {
@@ -30,6 +45,9 @@ export class BountyEngineClient {
     this.apiKey = options.apiKey;
     this.adminKey = options.adminKey;
     this.userId = options.userId;
+    this.gatewayAppId = options.gatewayAppId;
+    this.gatewayApiKey = options.gatewayApiKey;
+    this.gatewayHmacSecret = options.gatewayHmacSecret;
     this.fetchFn = options.fetchFn || globalThis.fetch.bind(globalThis);
   }
 
@@ -40,7 +58,7 @@ export class BountyEngineClient {
       ...((options.headers as Record<string, string>) || {}),
     };
 
-    if (this.apiKey) {
+    if (this.apiKey && !headers['Authorization']) {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
       headers['x-api-key'] = this.apiKey;
     }
@@ -192,6 +210,66 @@ export class BountyEngineClient {
       headers: customHeaders,
       body: JSON.stringify(params),
     });
+  }
+
+  private async mutateGatewayTokens(
+    direction: 'debit' | 'credit',
+    params: GatewayTokenMutationOptions
+  ): Promise<GatewayTokenMutationResult> {
+    const appId = params.app_id || this.gatewayAppId;
+    const gatewayApiKey = params.gatewayApiKey || this.gatewayApiKey;
+    const usesConfiguredGatewayIdentity = appId === this.gatewayAppId && gatewayApiKey === this.gatewayApiKey;
+    const hmacSecret =
+      params.gatewayHmacSecret || (usesConfiguredGatewayIdentity ? this.gatewayHmacSecret : undefined);
+
+    if (!appId) {
+      throw new Error('Gateway app_id is required for cross-app token mutations.');
+    }
+    if (!gatewayApiKey) {
+      throw new Error('Gateway API key is required for cross-app token mutations.');
+    }
+    if (!hmacSecret) {
+      throw new Error('A distinct gateway HMAC secret is required for cross-app token mutations.');
+    }
+
+    const payload: GatewayTokenMutationRequest = {
+      user_id: params.user_id,
+      amount_bigint: params.amount_bigint,
+      operation_type: params.operation_type,
+      idempotency_key: params.idempotency_key,
+      app_id: appId,
+      ...(params.metadata ? { metadata: params.metadata } : {}),
+    };
+    const rawBody = JSON.stringify(payload);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = createHmac('sha256', hmacSecret)
+      .update(`${timestamp}.${direction}.`, 'utf8')
+      .update(rawBody, 'utf8')
+      .digest('hex');
+
+    return this.request(`/api/v1/gateway/tokens/${direction}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${gatewayApiKey}`,
+        'x-sunshade-timestamp': timestamp,
+        'x-sunshade-signature': `sha256=${signature}`,
+      },
+      body: rawBody,
+    });
+  }
+
+  /**
+   * Debit utility tokens through the cross-app concurrency-safe token gateway.
+   */
+  async debitGatewayTokens(params: GatewayTokenMutationOptions): Promise<GatewayTokenMutationResult> {
+    return this.mutateGatewayTokens('debit', params);
+  }
+
+  /**
+   * Credit utility tokens through the cross-app concurrency-safe token gateway.
+   */
+  async creditGatewayTokens(params: GatewayTokenMutationOptions): Promise<GatewayTokenMutationResult> {
+    return this.mutateGatewayTokens('credit', params);
   }
 
   /**
