@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/api/app';
@@ -208,6 +209,32 @@ describe('Cross-App Token Gateway Routes', () => {
         'utf16-event-001',
         expect.any(Object)
       );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it('rejects compressed bodies instead of signing a different byte representation', async () => {
+    const compressedBody = gzipSync(Buffer.from(payload({ idempotency_key: 'gzip-event-001' }), 'utf8'));
+    const server = app.listen(0);
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/gateway/tokens/debit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+          ...signedHeaders(compressedBody),
+        },
+        body: compressedBody as unknown as BodyInit,
+      });
+
+      expect(res.status).toBe(415);
+      expect(mutateUserTokens).not.toHaveBeenCalled();
     } finally {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));

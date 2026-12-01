@@ -23,6 +23,7 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use(cors());
   app.use(
     express.json({
+      inflate: false,
       verify: (req, _res, buf) => {
         (req as any).rawBody = buf;
       },
