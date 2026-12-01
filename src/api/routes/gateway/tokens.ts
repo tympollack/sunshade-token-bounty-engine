@@ -36,18 +36,14 @@ function safeSecretEqual(left: string, right: string): boolean {
 }
 
 function normalizeCredential(value: any): GatewayAppCredential | null {
-  if (typeof value === 'string') {
-    return value.trim() ? { apiKey: value.trim(), hmacSecret: value.trim() } : null;
-  }
-
   if (!value || typeof value !== 'object') return null;
 
   const apiKey = String(value.apiKey || value.api_key || value.key || value.token || '').trim();
   const hmacSecret = String(
-    value.hmacSecret || value.hmac_secret || value.signingSecret || value.signing_secret || value.secret || apiKey
+    value.hmacSecret || value.hmac_secret || value.signingSecret || value.signing_secret || value.secret || ''
   ).trim();
 
-  if (!apiKey || !hmacSecret) return null;
+  if (!apiKey || !hmacSecret || apiKey === hmacSecret) return null;
   return { apiKey, hmacSecret };
 }
 
@@ -76,8 +72,8 @@ export function parseGatewayAppCredentials(rawConfig: string | undefined): Map<s
     const appId = cleanEntry.slice(0, separatorIndex).trim();
     const credentialValue = cleanEntry.slice(separatorIndex + 1).trim();
     const [apiKey, hmacSecret] = credentialValue.split('|').map((part) => part.trim());
-    if (appId && apiKey) {
-      credentials.set(appId, { apiKey, hmacSecret: hmacSecret || apiKey });
+    if (appId && apiKey && hmacSecret && apiKey !== hmacSecret) {
+      credentials.set(appId, { apiKey, hmacSecret });
     }
   }
 
@@ -96,18 +92,18 @@ function getConfiguredCredentials(): Map<string, GatewayAppCredential> {
   return credentialCache;
 }
 
-function getRawBody(req: Request): string {
+function getRawBody(req: Request): string | Buffer {
   const rawBody = (req as any).rawBody;
-  if (typeof rawBody === 'string') return rawBody;
-  if (Buffer.isBuffer(rawBody)) return rawBody.toString('utf8');
+  if (typeof rawBody === 'string' || Buffer.isBuffer(rawBody)) return rawBody;
   return JSON.stringify(req.body ?? {});
 }
 
 export function verifyGatewayRequestSignature(params: {
-  rawBody: string;
+  rawBody: string | Buffer;
   timestamp: string;
   signature: string;
   secret: string;
+  direction: GatewayTokenMutationDirection;
   nowSeconds?: number;
   toleranceSeconds?: number;
 }): boolean {
@@ -128,7 +124,8 @@ export function verifyGatewayRequestSignature(params: {
   if (!/^[0-9a-f]{64}$/i.test(cleanSignature)) return false;
 
   const expected = createHmac('sha256', params.secret)
-    .update(`${params.timestamp}.${params.rawBody}`, 'utf8')
+    .update(`${params.timestamp}.${params.direction}.`, 'utf8')
+    .update(params.rawBody)
     .digest('hex');
 
   return timingSafeEqual(Buffer.from(cleanSignature, 'hex'), Buffer.from(expected, 'hex'));
@@ -145,7 +142,11 @@ interface GatewayAuthFailure {
   error: string;
 }
 
-function authenticateGatewayRequest(req: Request, rawBody: string): GatewayAuthSuccess | GatewayAuthFailure {
+function authenticateGatewayRequest(
+  req: Request,
+  rawBody: string | Buffer,
+  direction: GatewayTokenMutationDirection
+): GatewayAuthSuccess | GatewayAuthFailure {
   let credentials: Map<string, GatewayAppCredential>;
   try {
     credentials = getConfiguredCredentials();
@@ -213,6 +214,7 @@ function authenticateGatewayRequest(req: Request, rawBody: string): GatewayAuthS
     timestamp,
     signature,
     secret: matchedCredential.hmacSecret,
+    direction,
   });
 
   if (!isValidSignature) {
@@ -249,6 +251,21 @@ function isReservedMetadataError(err: any): boolean {
   return message.includes('Metadata contains a reserved ledger key');
 }
 
+function isReservedOperationTypeError(err: any): boolean {
+  const message = String(err?.message || '');
+  return message.includes('ERR_RESERVED_OPERATION_TYPE');
+}
+
+function isBalanceOverflowError(err: any): boolean {
+  const message = String(err?.message || '');
+  return message.includes('ERR_BALANCE_OVERFLOW');
+}
+
+function isRebateMintAccountingError(err: any): boolean {
+  const message = String(err?.message || '');
+  return message.includes('ERR_REBATE_MINT_REQUIRES_ACCOUNTING');
+}
+
 async function handleTokenMutation(
   gateway: LedgerGateway,
   direction: GatewayTokenMutationDirection,
@@ -256,7 +273,7 @@ async function handleTokenMutation(
   res: Response
 ): Promise<void> {
   const rawBody = getRawBody(req);
-  const auth = authenticateGatewayRequest(req, rawBody);
+  const auth = authenticateGatewayRequest(req, rawBody, direction);
   if (!auth.ok) {
     res.status(auth.status).json({ success: false, error: auth.error });
     return;
@@ -337,6 +354,33 @@ async function handleTokenMutation(
       res.status(400).json({
         success: false,
         error: 'Invalid metadata: reserved ledger keys are not allowed.',
+      });
+      return;
+    }
+
+    if (isReservedOperationTypeError(err)) {
+      res.status(400).json({
+        success: false,
+        error: 'ERR_RESERVED_OPERATION_TYPE',
+        message: 'The requested operation type is reserved for a dedicated ledger path.',
+      });
+      return;
+    }
+
+    if (isBalanceOverflowError(err)) {
+      res.status(409).json({
+        success: false,
+        error: 'ERR_BALANCE_OVERFLOW',
+        message: 'The resulting balance exceeds the supported API range.',
+      });
+      return;
+    }
+
+    if (isRebateMintAccountingError(err)) {
+      res.status(400).json({
+        success: false,
+        error: 'ERR_REBATE_MINT_REQUIRES_ACCOUNTING',
+        message: 'Work-rebate minting requires dedicated lifetime and prestige accounting.',
       });
       return;
     }

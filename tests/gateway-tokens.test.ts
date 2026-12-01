@@ -3,16 +3,20 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { createApp } from '../src/api/app';
 import { DatabaseError, LedgerGateway } from '../src/db/ledgerGateway';
+import { parseGatewayAppCredentials } from '../src/api/routes/gateway/tokens';
 
 const APP_ID = 'makerverse';
 const APP_KEY = 'tk_live_app_makerverse_test_key';
 const HMAC_SECRET = 'gateway-test-hmac-secret';
+const COZY_KEY = 'tk_live_app_cozy_test_key';
+const COZY_HMAC_SECRET = 'cozy-test-hmac-secret';
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 
-function signPayload(rawBody: string, timestamp?: string) {
+function signPayload(rawBody: string | Buffer, direction: 'debit' | 'credit', timestamp?: string) {
   const ts = timestamp || String(Math.floor(Date.now() / 1000));
   const signature = createHmac('sha256', HMAC_SECRET)
-    .update(`${ts}.${rawBody}`, 'utf8')
+    .update(`${ts}.${direction}.`, 'utf8')
+    .update(rawBody)
     .digest('hex');
   return { timestamp: ts, signature: `sha256=${signature}` };
 }
@@ -30,7 +34,15 @@ describe('Cross-App Token Gateway Routes', () => {
         apiKey: APP_KEY,
         hmacSecret: HMAC_SECRET,
       },
-      cozy: 'tk_live_app_cozy_test_key',
+      cozy: {
+        apiKey: COZY_KEY,
+        hmacSecret: COZY_HMAC_SECRET,
+      },
+      ignored_shared_secret_app: {
+        apiKey: 'same-token-and-secret',
+        hmacSecret: 'same-token-and-secret',
+      },
+      ignored_token_only_app: 'tk_live_app_token_only',
     });
     delete process.env.GATEWAY_APP_KEYS;
 
@@ -58,8 +70,8 @@ describe('Cross-App Token Gateway Routes', () => {
     });
   }
 
-  function signedHeaders(rawBody: string, timestamp?: string) {
-    const signed = signPayload(rawBody, timestamp);
+  function signedHeaders(rawBody: string | Buffer, direction: 'debit' | 'credit' = 'debit', timestamp?: string) {
+    const signed = signPayload(rawBody, direction, timestamp);
     return {
       Authorization: `Bearer ${APP_KEY}`,
       'x-sunshade-timestamp': signed.timestamp,
@@ -106,7 +118,7 @@ describe('Cross-App Token Gateway Routes', () => {
     const res = await request(app)
       .post('/api/v1/gateway/tokens/credit')
       .set('Content-Type', 'application/json')
-      .set(signedHeaders(rawBody))
+      .set(signedHeaders(rawBody, 'credit'))
       .send(rawBody);
 
     expect(res.status).toBe(200);
@@ -142,7 +154,7 @@ describe('Cross-App Token Gateway Routes', () => {
     const stale = await request(app)
       .post('/api/v1/gateway/tokens/debit')
       .set('Content-Type', 'application/json')
-      .set(signedHeaders(rawBody, staleTimestamp))
+      .set(signedHeaders(rawBody, 'debit', staleTimestamp))
       .send(rawBody);
     expect(stale.status).toBe(401);
 
@@ -154,6 +166,61 @@ describe('Cross-App Token Gateway Routes', () => {
       .send(rawBody);
     expect(badSignature.status).toBe(401);
     expect(mutateUserTokens).not.toHaveBeenCalled();
+  });
+
+  it('binds HMAC signatures to the requested mutation direction', async () => {
+    const rawBody = payload({ idempotency_key: 'direction-replay-001' });
+    const res = await request(app)
+      .post('/api/v1/gateway/tokens/debit')
+      .set('Content-Type', 'application/json')
+      .set(signedHeaders(rawBody, 'credit'))
+      .send(rawBody);
+
+    expect(res.status).toBe(401);
+    expect(mutateUserTokens).not.toHaveBeenCalled();
+  });
+
+  it('verifies signatures over the original UTF-16 request bytes', async () => {
+    const rawBody = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(payload({ idempotency_key: 'utf16-event-001' }), 'utf16le'),
+    ]);
+    const server = app.listen(0);
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/gateway/tokens/debit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-16',
+          ...signedHeaders(rawBody),
+        },
+        body: rawBody as unknown as BodyInit,
+      });
+
+      expect(res.status).toBe(200);
+      expect(mutateUserTokens).toHaveBeenCalledWith(
+        USER_ID,
+        'utility_token',
+        -5000,
+        'game_event_debit',
+        'utf16-event-001',
+        expect.any(Object)
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  });
+
+  it('ignores credentials that do not configure a distinct signing secret', () => {
+    const credentials = parseGatewayAppCredentials(process.env.GATEWAY_APP_CREDENTIALS);
+
+    expect(credentials.get(APP_ID)?.hmacSecret).toBe(HMAC_SECRET);
+    expect(credentials.has('ignored_shared_secret_app')).toBe(false);
+    expect(credentials.has('ignored_token_only_app')).toBe(false);
   });
 
   it('rejects malformed payloads with 400 after authentication', async () => {
@@ -170,20 +237,18 @@ describe('Cross-App Token Gateway Routes', () => {
   });
 
   it('rejects app_id spoofing even when the bearer token is valid for another app', async () => {
-    const cozyKey = 'tk_live_app_cozy_test_key';
     const rawBody = payload({ app_id: APP_ID });
-    const signed = signPayload(rawBody, undefined);
-
-    // cozy uses its token as its HMAC secret in the string shorthand configuration.
-    const cozySignature = createHmac('sha256', cozyKey)
-      .update(`${signed.timestamp}.${rawBody}`, 'utf8')
+    const signed = signPayload(rawBody, 'debit', undefined);
+    const cozySignature = createHmac('sha256', COZY_HMAC_SECRET)
+      .update(`${signed.timestamp}.debit.`, 'utf8')
+      .update(rawBody)
       .digest('hex');
 
     const res = await request(app)
       .post('/api/v1/gateway/tokens/debit')
       .set('Content-Type', 'application/json')
       .set({
-        Authorization: `Bearer ${cozyKey}`,
+        Authorization: `Bearer ${COZY_KEY}`,
         'x-sunshade-timestamp': signed.timestamp,
         'x-sunshade-signature': `sha256=${cozySignature}`,
       })
@@ -239,7 +304,7 @@ describe('Cross-App Token Gateway Routes', () => {
     expect(res.body.error).toContain('reserved ledger keys');
   });
 
-  it('supports repeated idempotency keys by returning the balance produced by the atomic RPC', async () => {
+  it('forwards repeated idempotency keys to the atomic RPC without client-side replay handling', async () => {
     mutateUserTokens.mockResolvedValue(40000);
     const rawBody = payload({ idempotency_key: 'duplicate-key-001' });
 

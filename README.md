@@ -105,7 +105,7 @@ High-frequency cross-app utility-token mutations for Makerverse, Cozy, and game 
 
 - `Authorization: Bearer tk_live_app_...`
 - `x-sunshade-timestamp: <unix-seconds>` within a 60-second replay window
-- `x-sunshade-signature: sha256=<hex-hmac>` where the HMAC input is `<unix-seconds>.<raw-json-body>`
+- `x-sunshade-signature: sha256=<hex-hmac>` where the HMAC input is `<unix-seconds>.<debit|credit>.<raw-request-body-bytes>`
 
 Payload:
 ```json

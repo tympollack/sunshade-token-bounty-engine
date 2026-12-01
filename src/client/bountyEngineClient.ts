@@ -218,7 +218,9 @@ export class BountyEngineClient {
   ): Promise<GatewayTokenMutationResult> {
     const appId = params.app_id || this.gatewayAppId;
     const gatewayApiKey = params.gatewayApiKey || this.gatewayApiKey;
-    const hmacSecret = params.gatewayHmacSecret || this.gatewayHmacSecret || gatewayApiKey;
+    const usesConfiguredGatewayIdentity = appId === this.gatewayAppId && gatewayApiKey === this.gatewayApiKey;
+    const hmacSecret =
+      params.gatewayHmacSecret || (usesConfiguredGatewayIdentity ? this.gatewayHmacSecret : undefined);
 
     if (!appId) {
       throw new Error('Gateway app_id is required for cross-app token mutations.');
@@ -227,7 +229,7 @@ export class BountyEngineClient {
       throw new Error('Gateway API key is required for cross-app token mutations.');
     }
     if (!hmacSecret) {
-      throw new Error('Gateway HMAC secret is required for cross-app token mutations.');
+      throw new Error('A distinct gateway HMAC secret is required for cross-app token mutations.');
     }
 
     const payload: GatewayTokenMutationRequest = {
@@ -241,7 +243,8 @@ export class BountyEngineClient {
     const rawBody = JSON.stringify(payload);
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signature = createHmac('sha256', hmacSecret)
-      .update(`${timestamp}.${rawBody}`, 'utf8')
+      .update(`${timestamp}.${direction}.`, 'utf8')
+      .update(rawBody, 'utf8')
       .digest('hex');
 
     return this.request(`/api/v1/gateway/tokens/${direction}`, {

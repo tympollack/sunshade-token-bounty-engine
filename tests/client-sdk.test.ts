@@ -221,7 +221,8 @@ describe('BountyEngineClient SDK Tests', () => {
 
     const rawBody = String(init.body);
     const expectedSignature = createHmac('sha256', 'gateway-hmac-secret')
-      .update(`${init.headers['x-sunshade-timestamp']}.${rawBody}`, 'utf8')
+      .update(`${init.headers['x-sunshade-timestamp']}.debit.`, 'utf8')
+      .update(rawBody, 'utf8')
       .digest('hex');
     expect(init.headers['x-sunshade-signature']).toBe(`sha256=${expectedSignature}`);
     expect(JSON.parse(rawBody)).toMatchObject({
@@ -230,5 +231,60 @@ describe('BountyEngineClient SDK Tests', () => {
       operation_type: 'game_event_debit',
       idempotency_key: 'evt-1',
     });
+  });
+
+  it('requires an explicit HMAC secret when bearer gateway credentials are overridden', async () => {
+    const client = new BountyEngineClient({
+      baseUrl: 'http://localhost:4000',
+      gatewayAppId: 'makerverse',
+      gatewayApiKey: 'configured-key',
+      gatewayHmacSecret: 'configured-secret',
+    });
+
+    await expect(
+      client.debitGatewayTokens({
+        user_id: '11111111-1111-4111-8111-111111111111',
+        amount_bigint: 1000,
+        operation_type: 'game_event_debit',
+        idempotency_key: 'evt-override',
+        app_id: 'other-app',
+        gatewayApiKey: 'other-key',
+      })
+    ).rejects.toThrow('distinct gateway HMAC secret');
+  });
+
+  it('uses per-request HMAC secrets when overriding gateway credentials', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true, updated_balance: 9000 }),
+    });
+    const client = new BountyEngineClient({
+      baseUrl: 'http://localhost:4000',
+      gatewayAppId: 'makerverse',
+      gatewayApiKey: 'configured-key',
+      gatewayHmacSecret: 'configured-secret',
+      fetchFn: mockFetch as any,
+    });
+
+    await client.creditGatewayTokens({
+      user_id: '11111111-1111-4111-8111-111111111111',
+      amount_bigint: 250,
+      operation_type: 'game_reward_credit',
+      idempotency_key: 'evt-override',
+      app_id: 'other-app',
+      gatewayApiKey: 'other-key',
+      gatewayHmacSecret: 'other-secret',
+    });
+
+    const [url, init] = mockFetch.mock.calls[0] as any[];
+    const rawBody = String(init.body);
+    const expectedSignature = createHmac('sha256', 'other-secret')
+      .update(`${init.headers['x-sunshade-timestamp']}.credit.`, 'utf8')
+      .update(rawBody, 'utf8')
+      .digest('hex');
+
+    expect(url).toBe('http://localhost:4000/api/v1/gateway/tokens/credit');
+    expect(init.headers.Authorization).toBe('Bearer other-key');
+    expect(init.headers['x-sunshade-signature']).toBe(`sha256=${expectedSignature}`);
   });
 });

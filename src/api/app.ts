@@ -24,7 +24,7 @@ export function createApp(options?: CreateAppOptions): Express {
   app.use(
     express.json({
       verify: (req, _res, buf) => {
-        (req as any).rawBody = buf.toString('utf8');
+        (req as any).rawBody = buf;
       },
     })
   );
