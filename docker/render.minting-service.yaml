@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: sunshade-minting-service-stag
+    runtime: docker
+    dockerfilePath: ./docker/minting-service.Dockerfile
+    dockerContext: .
+    plan: starter
+    region: oregon
+    branch: staging
+    healthCheckPath: /api/v1/mint/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4000"
+      - key: ENABLE_DIRECT_EXECUTION_MINT
+        value: "false"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: MINT_SERVICE_SECRET
+        sync: false
+      - key: INTERNAL_HEALTH_TOKEN
+        sync: false
+      - key: ADMIN_OVERRIDE_KEY
+        sync: false
+      - key: ENGINE_API_KEY
+        sync: false
+      - key: GATEWAY_APP_CREDENTIALS
+        sync: false
