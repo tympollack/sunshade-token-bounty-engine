@@ -10,28 +10,40 @@ import { createWalletsRouter } from './routes/wallets';
 import { createEscrowRouter } from './routes/escrow';
 import { createHealthRouter } from './routes/health';
 import { createGatewayTokensRouter } from './routes/gateway/tokens';
+import { MintService } from '../lib/minting/mintService';
+import { createMintingServiceRouter } from '../lib/minting/router';
 
 export interface CreateAppOptions {
   gateway?: LedgerGateway;
+  mintService?: MintService;
   skipAuth?: boolean;
 }
 
 export function createApp(options?: CreateAppOptions): Express {
   const app = express();
   const gateway = options?.gateway || new LedgerGateway();
+  const mintService = options?.mintService || new MintService();
 
   app.use(cors());
-  app.use('/api/v1/gateway/tokens', (req, res, next) => {
+  const rejectCompressedBody = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ): void => {
     const contentEncoding = String(req.headers['content-encoding'] || 'identity').toLowerCase();
     if (contentEncoding !== 'identity') {
       res.status(415).json({
         success: false,
-        error: 'Gateway token mutation requests must send an uncompressed JSON body.',
+        error: 'Signed mutation requests must send an uncompressed JSON body.',
       });
       return;
     }
     next();
-  });
+  };
+  app.use('/api/v1/gateway/tokens', rejectCompressedBody);
+  app.use('/api/v1/mint/attest', rejectCompressedBody);
+  app.use('/api/v1/mint/reconcile', rejectCompressedBody);
+  app.use('/api/v1/bounties/attest', rejectCompressedBody);
   app.use(
     express.json({
       verify: (req, _res, buf) => {
@@ -45,6 +57,9 @@ export function createApp(options?: CreateAppOptions): Express {
 
   // Cross-app token gateway uses application-specific bearer keys and HMAC validation.
   app.use('/api/v1/gateway/tokens', createGatewayTokensRouter(gateway));
+
+  // Authoritative minting service router (isolated auth & health contract).
+  app.use('/api/v1', createMintingServiceRouter(mintService));
 
   // Authentication guard
   if (!options?.skipAuth) {
