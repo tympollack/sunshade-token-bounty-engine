@@ -1,6 +1,8 @@
 import { createHmac } from 'node:crypto';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import express from 'express';
 import request from 'supertest';
-import { beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app';
 import {
   DEFAULT_MINT_POLICY,
@@ -11,6 +13,7 @@ import {
 } from '../../src/lib/minting/calculations';
 import {
   MintService,
+  SupabaseMintRepository,
   type AttestAndMintRpcParams,
   type AttestAndMintRpcResult,
   type InfrastructureArtifactRecord,
@@ -18,13 +21,15 @@ import {
   type MintServiceRepository,
   type SupplyTotalsSnapshot,
 } from '../../src/lib/minting/mintService';
-import type { MintPolicyConfig } from '../../src/lib/minting/schemas';
+import { createMintingServiceRouter } from '../../src/lib/minting/router';
+import type { MintPolicyConfig, MintStream } from '../../src/lib/minting/schemas';
 
 class InMemoryMintRepository implements MintServiceRepository {
   policy: MintPolicyConfig = { ...DEFAULT_MINT_POLICY };
   artifacts = new Map<string, InfrastructureArtifactRecord>();
   attestationsByKey = new Map<string, AttestAndMintRpcResult>();
   attestationsByWorkItemStream = new Map<string, AttestAndMintRpcResult>();
+  walletBalances = new Map<string, number>();
   ledgerRows: Array<{
     work_item_id: string;
     mint_stream: string;
@@ -46,9 +51,16 @@ class InMemoryMintRepository implements MintServiceRepository {
     return existing ? { ...existing } : null;
   }
 
+  private creditWallet(wallet: string, amount: number): number {
+    const next = (this.walletBalances.get(wallet) ?? 0) + amount;
+    this.walletBalances.set(wallet, next);
+    return next;
+  }
+
   async attestAndMintSht(params: AttestAndMintRpcParams): Promise<AttestAndMintRpcResult> {
     this.rpcCalls += 1;
-    const streamKey = `${params.p_work_item_id}::${params.p_mint_stream}`;
+    const normalizedWorkItemId = params.p_work_item_id.toLowerCase();
+    const streamKey = `${normalizedWorkItemId}::${params.p_mint_stream}`;
     const existing =
       this.attestationsByKey.get(params.p_idempotency_key) ??
       this.attestationsByWorkItemStream.get(streamKey);
@@ -57,6 +69,8 @@ class InMemoryMintRepository implements MintServiceRepository {
       return {
         ...existing,
         already_minted: true,
+        surplus_amount_sht: 0,
+        surplus_mint_stream: null,
       };
     }
 
@@ -74,19 +88,32 @@ class InMemoryMintRepository implements MintServiceRepository {
         ? SYSTEM_ECOSYSTEM_POOL_WALLET
         : params.p_recipient_wallet_id;
 
+    let walletBalance = this.walletBalances.get(recipientWalletId) ?? 0;
     if (params.p_amount_sht > 0) {
       this.ledgerRows.push({
-        work_item_id: params.p_work_item_id,
+        work_item_id: normalizedWorkItemId,
         mint_stream: params.p_mint_stream,
         wallet: recipientWalletId,
         amount: params.p_amount_sht,
         idempotency_key: params.p_idempotency_key,
       });
+      walletBalance = this.creditWallet(recipientWalletId, params.p_amount_sht);
     }
 
-    const walletBalance = this.ledgerRows
-      .filter((row) => row.wallet === recipientWalletId)
-      .reduce((sum, row) => sum + row.amount, 0);
+    // Atomic dual-leg surplus mint inside the same RPC call
+    const surplusAmount = params.p_surplus_amount_sht ?? 0;
+    let surplusStream: MintStream | null = null;
+    if (surplusAmount > 0) {
+      surplusStream = params.p_artifact_ref_id ? 'ATTRIBUTED_POOL_MINT' : 'ECOSYSTEM_UPKEEP_MINT';
+      this.ledgerRows.push({
+        work_item_id: normalizedWorkItemId,
+        mint_stream: surplusStream,
+        wallet: SYSTEM_ECOSYSTEM_POOL_WALLET,
+        amount: surplusAmount,
+        idempotency_key: `${params.p_idempotency_key}:surplus`,
+      });
+      this.creditWallet(SYSTEM_ECOSYSTEM_POOL_WALLET, surplusAmount);
+    }
 
     const created: AttestAndMintRpcResult = {
       already_minted: false,
@@ -94,12 +121,15 @@ class InMemoryMintRepository implements MintServiceRepository {
       recipient_wallet_id: recipientWalletId,
       mint_stream: params.p_mint_stream,
       wallet_balance: walletBalance,
+      surplus_amount_sht: surplusAmount,
+      surplus_mint_stream: surplusStream,
       attestation: {
-        work_item_ref: params.p_work_item_id,
+        work_item_ref: normalizedWorkItemId,
         mint_stream: params.p_mint_stream,
         idempotency_key: params.p_idempotency_key,
         amount_sht: params.p_amount_sht,
         recipient_wallet_id: recipientWalletId,
+        patronage_credit_awarded: params.p_patronage_credit_awarded,
       },
     };
 
@@ -136,17 +166,24 @@ class InMemoryMintRepository implements MintServiceRepository {
   }
 
   async getSupplyTotals(): Promise<SupplyTotalsSnapshot> {
-    const minted = this.ledgerRows.reduce((sum, row) => sum + row.amount, 0);
-    const escrowed = this.ledgerRows
-      .filter((row) => row.wallet === SYSTEM_ECOSYSTEM_POOL_WALLET)
-      .reduce((sum, row) => sum + row.amount, 0);
-    const circulating = minted - escrowed;
+    const minted = this.ledgerRows.filter((r) => r.amount > 0).reduce((s, r) => s + r.amount, 0);
+    const burned = this.ledgerRows
+      .filter((r) => r.amount < 0)
+      .reduce((s, r) => s + Math.abs(r.amount), 0);
+    const escrowed = this.walletBalances.get(SYSTEM_ECOSYSTEM_POOL_WALLET) ?? 0;
+    let circulating = 0;
+    for (const [wallet, balance] of this.walletBalances.entries()) {
+      if (wallet !== SYSTEM_ECOSYSTEM_POOL_WALLET) circulating += balance;
+    }
+    const drift = minted - (circulating + burned + escrowed);
     return {
+      available: true,
       minted_total: minted,
       circulating_total: circulating,
-      burned_total: 0,
+      burned_total: burned,
       escrowed_total: escrowed,
-      invariant_balanced: minted === circulating + escrowed,
+      drift,
+      invariant_balanced: drift === 0,
     };
   }
 }
@@ -204,7 +241,7 @@ describe('Minting Service Invariant Suite', () => {
     process.env.ENABLE_DIRECT_EXECUTION_MINT = savedEnv.ENABLE_DIRECT_EXECUTION_MINT;
   });
 
-  it('1. Duplicate Idempotency-Key and (work_item_id, mint_stream) replay returns already_minted=true and mints strictly once', async () => {
+  it('1. Duplicate Idempotency-Key and (work_item_id, mint_stream) replay returns already_minted=true, zero new amount, and zero new patronage', async () => {
     const payload = {
       work_item_id: 'task-idem-001',
       tenant_id: TEST_TENANT_ID,
@@ -226,8 +263,9 @@ describe('Minting Service Invariant Suite', () => {
     expect(first.body.recipient_wallet_id).toBe(SYSTEM_ECOSYSTEM_POOL_WALLET);
     expect(first.body.mint_stream).toBe('ATTRIBUTED_POOL_MINT');
     expect(first.body.patronage_credit_awarded).toBe(2500);
+    expect(first.body.attestation.patronage_credit_awarded).toBe(2500);
 
-    // Replay with identical Idempotency-Key
+    // Replay with identical Idempotency-Key (artifact uses is now 1)
     const replayByKey = await request(app)
       .post('/api/v1/mint/attest')
       .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
@@ -237,6 +275,8 @@ describe('Minting Service Invariant Suite', () => {
     expect(replayByKey.status).toBe(200);
     expect(replayByKey.body.already_minted).toBe(true);
     expect(replayByKey.body.amount_sht).toBe(0);
+    expect(replayByKey.body.patronage_credit_awarded).toBe(0);
+    expect(replayByKey.body.attestation.patronage_credit_awarded).toBe(2500);
 
     // Replay with different Idempotency-Key but same (work_item_id, mint_stream)
     const replayByStream = await request(app)
@@ -248,6 +288,8 @@ describe('Minting Service Invariant Suite', () => {
     expect(replayByStream.status).toBe(200);
     expect(replayByStream.body.already_minted).toBe(true);
     expect(replayByStream.body.amount_sht).toBe(0);
+    expect(replayByStream.body.patronage_credit_awarded).toBe(0);
+    expect(replayByStream.body.attestation.patronage_credit_awarded).toBe(2500);
 
     expect(repo.ledgerRows).toHaveLength(1);
     expect(repo.artifacts.get('art-core-router')?.cumulative_uses).toBe(1);
@@ -338,7 +380,7 @@ describe('Minting Service Invariant Suite', () => {
     expect(repo.ledgerRows).toHaveLength(0);
   });
 
-  it('4. process_efficiency_factor 0.80 reduces routine payout by 20% and routes exact delta to reclaimedToolingSurplusTokens', () => {
+  it('4. process_efficiency_factor 0.80 reduces routine payout by 20% and routes exact delta to reclaimedToolingSurplusTokens atomically', async () => {
     const result = computeUpkeepYield({
       ledger_mode: 'audited_production',
       proof_ref: { commit_sha: 'abcdef1234567890' },
@@ -351,6 +393,49 @@ describe('Minting Service Invariant Suite', () => {
     expect(result.routinePayoutTokens + result.reclaimedToolingSurplusTokens).toBe(
       result.grossMintTokens
     );
+
+    // Direct execution dual-leg mint commits both legs in a SINGLE atomic RPC call
+    repo.policy.enable_direct_execution_mint = true;
+    process.env.ENABLE_DIRECT_EXECUTION_MINT = 'true';
+
+    const first = await request(app)
+      .post('/api/v1/mint/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('Idempotency-Key', 'idem-dual-leg-001')
+      .send({
+        work_item_id: 'task-dual-leg-001',
+        ledger_mode: 'audited_production',
+        recipient_user_id: TEST_USER_ID,
+        process_efficiency_factor: 0.8,
+        proof_ref: { commit_sha: 'abcdef1234567890' },
+      });
+
+    expect(first.status).toBe(200);
+    expect(first.body.direct_execution_mint_enabled).toBe(true);
+    expect(first.body.amount_sht).toBe(12000);
+    expect(first.body.surplus_amount_sht).toBe(3000);
+    expect(repo.rpcCalls).toBe(1);
+    expect(repo.ledgerRows).toHaveLength(2);
+    expect(repo.walletBalances.get(TEST_USER_ID)).toBe(12000);
+    expect(repo.walletBalances.get(SYSTEM_ECOSYSTEM_POOL_WALLET)).toBe(3000);
+
+    const replay = await request(app)
+      .post('/api/v1/mint/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('Idempotency-Key', 'idem-dual-leg-001')
+      .send({
+        work_item_id: 'task-dual-leg-001',
+        ledger_mode: 'audited_production',
+        recipient_user_id: TEST_USER_ID,
+        process_efficiency_factor: 0.8,
+        proof_ref: { commit_sha: 'abcdef1234567890' },
+      });
+
+    expect(replay.status).toBe(200);
+    expect(replay.body.already_minted).toBe(true);
+    expect(replay.body.amount_sht).toBe(0);
+    expect(replay.body.surplus_amount_sht).toBe(0);
+    expect(repo.ledgerRows).toHaveLength(2);
   });
 
   it('5. calculateAttributedPatronage matches logarithmic survival-weighted curve', () => {
@@ -399,7 +484,7 @@ describe('Minting Service Invariant Suite', () => {
     expect(active.multiplier).toBe(3.5);
   });
 
-  it('7. Auth, browser-origin, idempotency header, health contract, and admin reconcile gates behave strictly', async () => {
+  it('7. Auth, browser-origin, idempotency header, health contract, admin fail-closed, and reconcile gates behave strictly', async () => {
     const bodyObj = {
       work_item_id: 'task-auth-001',
       ledger_mode: 'audited_production',
@@ -483,7 +568,17 @@ describe('Minting Service Invariant Suite', () => {
     expect(internalHealth.body.policy).toBeDefined();
     expect(internalHealth.body.outbox).toEqual({ available: true, pending: 0, failed: 0 });
 
-    // Reconcile requires admin key
+    // Reconcile fails closed (503) when ADMIN_OVERRIDE_KEY is unset (no built-in fallback)
+    delete process.env.ADMIN_OVERRIDE_KEY;
+    const unsetAdmin = await request(app)
+      .post('/api/v1/mint/reconcile')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('x-admin-key', 'sunshade-test-admin-key')
+      .send({});
+    expect(unsetAdmin.status).toBe(503);
+    process.env.ADMIN_OVERRIDE_KEY = TEST_ADMIN_KEY;
+
+    // Reconcile requires matching admin key
     const nonAdminReconcile = await request(app)
       .post('/api/v1/mint/reconcile')
       .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
@@ -508,6 +603,8 @@ describe('Minting Service Invariant Suite', () => {
       .send({ limit: 10 });
     expect(adminReconcile.status).toBe(200);
     expect(adminReconcile.body.attested).toBe(1);
+    expect(adminReconcile.body.supply.available).toBe(true);
+    expect(adminReconcile.body.supply.drift).toBe(0);
     expect(adminReconcile.body.supply.invariant_balanced).toBe(true);
   });
 
@@ -534,5 +631,49 @@ describe('Minting Service Invariant Suite', () => {
     expect(res.body.amount_sht).toBe(15000);
     expect(repo.ledgerRows).toHaveLength(1);
     expect(repo.ledgerRows[0].wallet).toBe(SYSTEM_ECOSYSTEM_POOL_WALLET);
+  });
+
+  it('9. SupabaseMintRepository.getSupplyTotals calls reconciliation RPC, detects drift, and fails closed when unavailable', async () => {
+    const rpcDrift = vi.fn().mockResolvedValue({
+      data: {
+        available: true,
+        minted_total: 100,
+        circulating_total: 60,
+        burned_total: 10,
+        escrowed_total: 20,
+        drift: 10,
+        invariant_balanced: false,
+      },
+      error: null,
+    });
+    const driftRepo = new SupabaseMintRepository({ rpc: rpcDrift } as unknown as SupabaseClient);
+    const driftTotals = await driftRepo.getSupplyTotals();
+    expect(rpcDrift).toHaveBeenCalledWith('get_mint_supply_reconciliation');
+    expect(driftTotals.available).toBe(true);
+    expect(driftTotals.drift).toBe(10);
+    expect(driftTotals.invariant_balanced).toBe(false);
+
+    const rpcMissing = vi.fn().mockResolvedValue({
+      data: null,
+      error: { code: 'PGRST202', message: 'Could not find the function public.get_mint_supply_reconciliation' },
+    });
+    const missingRepo = new SupabaseMintRepository({ rpc: rpcMissing } as unknown as SupabaseClient);
+    const missingTotals = await missingRepo.getSupplyTotals();
+    expect(missingTotals.available).toBe(false);
+    expect(missingTotals.invariant_balanced).toBe(false);
+  });
+
+  it('10. Rate limiter returns 429 once route limit is exceeded', async () => {
+    const limitedApp = express();
+    limitedApp.use(express.json());
+    limitedApp.use('/api/v1', createMintingServiceRouter(mintService, { rateLimitMax: 2 }));
+
+    const r1 = await request(limitedApp).get('/api/v1/mint/health');
+    const r2 = await request(limitedApp).get('/api/v1/mint/health');
+    const r3 = await request(limitedApp).get('/api/v1/mint/health');
+
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
   });
 });

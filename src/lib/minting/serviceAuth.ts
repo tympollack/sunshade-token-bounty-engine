@@ -65,6 +65,21 @@ function verifyHmacSignature(params: {
   return timingSafeEqual(Buffer.from(cleanSignature, 'hex'), Buffer.from(expectedHex, 'hex'));
 }
 
+function extractBearerToken(authHeader: unknown): { matched: boolean; token: string } {
+  if (typeof authHeader !== 'string') {
+    return { matched: false, token: '' };
+  }
+  const trimmed = authHeader.trimStart();
+  if (trimmed.length < 7 || trimmed.slice(0, 6).toLowerCase() !== 'bearer') {
+    return { matched: false, token: '' };
+  }
+  const afterScheme = trimmed.slice(6);
+  if (afterScheme.length === 0 || (afterScheme[0] !== ' ' && afterScheme[0] !== '\t')) {
+    return { matched: false, token: '' };
+  }
+  return { matched: true, token: afterScheme.trim() };
+}
+
 /**
  * Authenticates server-to-server minting service requests via either:
  *   - Authorization: Bearer <MINT_SERVICE_SECRET>
@@ -89,11 +104,9 @@ export function mintServiceAuth(req: Request, res: Response, next: NextFunction)
     return;
   }
 
-  const authHeader = req.headers.authorization;
-  const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
-  if (bearerMatch) {
-    const token = bearerMatch[1].trim();
-    if (token && safeSecretEqual(token, secret)) {
+  const bearer = extractBearerToken(req.headers.authorization);
+  if (bearer.matched) {
+    if (bearer.token && safeSecretEqual(bearer.token, secret)) {
       next();
       return;
     }
@@ -132,25 +145,22 @@ export function mintServiceAuth(req: Request, res: Response, next: NextFunction)
 
 /**
  * Administrative gate for sensitive minting operations (e.g. reconciliation).
+ * Fails closed with 503 when ADMIN_OVERRIDE_KEY is unset and never accepts built-in defaults.
  */
 export function requireMintAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const adminKeyHeader = req.headers['x-admin-key'];
-  const providedKey = typeof adminKeyHeader === 'string' ? adminKeyHeader.trim() : '';
   const configuredKey = process.env.ADMIN_OVERRIDE_KEY?.trim();
-
-  if (configuredKey) {
-    if (providedKey && safeSecretEqual(providedKey, configuredKey)) {
-      next();
-      return;
-    }
-    res.status(403).json({
+  if (!configuredKey) {
+    res.status(503).json({
       success: false,
-      error: 'Forbidden: valid administrative authorization is required.',
+      error: 'Service unavailable: administrative authorization is not configured.',
     });
     return;
   }
 
-  if (process.env.NODE_ENV !== 'production' && providedKey && safeSecretEqual(providedKey, 'sunshade-test-admin-key')) {
+  const adminKeyHeader = req.headers['x-admin-key'];
+  const providedKey = typeof adminKeyHeader === 'string' ? adminKeyHeader.trim() : '';
+
+  if (providedKey && safeSecretEqual(providedKey, configuredKey)) {
     next();
     return;
   }

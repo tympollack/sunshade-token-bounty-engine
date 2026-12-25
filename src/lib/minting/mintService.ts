@@ -43,6 +43,7 @@ export interface AttestAndMintRpcParams {
   p_proof_ref: Record<string, unknown>;
   p_tenant_id: string | null;
   p_project_id: string | null;
+  p_surplus_amount_sht?: number;
 }
 
 export interface AttestAndMintRpcResult {
@@ -51,6 +52,8 @@ export interface AttestAndMintRpcResult {
   recipient_wallet_id: string;
   mint_stream: MintStream;
   wallet_balance?: number;
+  surplus_amount_sht?: number;
+  surplus_mint_stream?: MintStream | null;
   attestation?: Record<string, unknown>;
 }
 
@@ -65,10 +68,12 @@ export interface MintOutboxRow {
 }
 
 export interface SupplyTotalsSnapshot {
+  available: boolean;
   minted_total: number;
   circulating_total: number;
   burned_total: number;
   escrowed_total: number;
+  drift: number;
   invariant_balanced: boolean;
 }
 
@@ -89,9 +94,15 @@ export interface MintServiceRepository {
 
 function isMissingRelationError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
-  if (error.code === '42P01' || error.code === 'PGRST205') return true;
+  if (error.code === '42P01' || error.code === '42883' || error.code === 'PGRST202' || error.code === 'PGRST205') {
+    return true;
+  }
   const msg = String(error.message || '').toLowerCase();
-  return msg.includes('does not exist') || msg.includes('could not find the table');
+  return (
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    msg.includes('could not find the function')
+  );
 }
 
 export class SupabaseMintRepository implements MintServiceRepository {
@@ -175,6 +186,12 @@ export class SupabaseMintRepository implements MintServiceRepository {
       mint_stream: (result.mint_stream as MintStream) ?? params.p_mint_stream,
       wallet_balance:
         result.wallet_balance !== undefined ? Number(result.wallet_balance) : undefined,
+      surplus_amount_sht:
+        result.surplus_amount_sht !== undefined ? Number(result.surplus_amount_sht) : 0,
+      surplus_mint_stream:
+        typeof result.surplus_mint_stream === 'string'
+          ? (result.surplus_mint_stream as MintStream)
+          : null,
       attestation:
         result.attestation && typeof result.attestation === 'object'
           ? (result.attestation as Record<string, unknown>)
@@ -265,50 +282,53 @@ export class SupabaseMintRepository implements MintServiceRepository {
   }
 
   async getSupplyTotals(): Promise<SupplyTotalsSnapshot> {
-    const { data, error } = await this.client
-      .from('hub_tokens_ledger')
-      .select('transaction_type, amount');
+    const { data, error } = await this.client.rpc('get_mint_supply_reconciliation');
 
     if (error) {
       if (isMissingRelationError(error)) {
         return {
+          available: false,
           minted_total: 0,
           circulating_total: 0,
           burned_total: 0,
           escrowed_total: 0,
-          invariant_balanced: true,
+          drift: 0,
+          invariant_balanced: false,
         };
       }
-      throw new Error(`Failed to aggregate hub_tokens_ledger supply totals: ${error.message}`);
+      throw new Error(`Failed to execute get_mint_supply_reconciliation: ${error.message}`);
     }
 
-    let mintedTotal = 0;
-    let burnedTotal = 0;
-    let escrowedTotal = 0;
-
-    for (const row of data ?? []) {
-      const amount = Number(row.amount ?? 0);
-      const txType = String(row.transaction_type ?? '');
-
-      if (txType === 'ECOSYSTEM_UPKEEP_MINT') {
-        mintedTotal += amount;
-        escrowedTotal += amount;
-      } else if (txType === 'SYSTEM_BOUNTY_ESCROW' || txType === 'PRESTIGE_OVERFLOW_DONATION') {
-        if (amount > 0) mintedTotal += amount;
-      } else if (txType === 'ECOSYSTEM_SERVICE_BURN' || txType === 'SYSTEM_PAYPAL_REDEMPTION') {
-        burnedTotal += Math.abs(amount);
-      }
+    if (!data || typeof data !== 'object') {
+      return {
+        available: false,
+        minted_total: 0,
+        circulating_total: 0,
+        burned_total: 0,
+        escrowed_total: 0,
+        drift: 0,
+        invariant_balanced: false,
+      };
     }
 
-    const circulatingTotal = Math.max(0, mintedTotal - burnedTotal - escrowedTotal);
-    const invariantBalanced = mintedTotal === circulatingTotal + burnedTotal + escrowedTotal;
+    const row = data as Record<string, unknown>;
+    const mintedTotal = Number(row.minted_total ?? 0);
+    const circulatingTotal = Number(row.circulating_total ?? 0);
+    const burnedTotal = Number(row.burned_total ?? 0);
+    const escrowedTotal = Number(row.escrowed_total ?? 0);
+    const drift =
+      row.drift !== undefined
+        ? Number(row.drift)
+        : mintedTotal - (circulatingTotal + burnedTotal + escrowedTotal);
 
     return {
+      available: row.available !== false,
       minted_total: mintedTotal,
       circulating_total: circulatingTotal,
       burned_total: burnedTotal,
       escrowed_total: escrowedTotal,
-      invariant_balanced: invariantBalanced,
+      drift,
+      invariant_balanced: Boolean(row.invariant_balanced) && drift === 0,
     };
   }
 }
@@ -332,7 +352,8 @@ export interface MintAttestServiceResult {
   direct_execution_mint_enabled: boolean;
   excluded: boolean;
   reason?: string;
-  surplus_attestation?: AttestAndMintRpcResult;
+  surplus_amount_sht?: number;
+  surplus_mint_stream?: MintStream | null;
   attestation?: Record<string, unknown>;
 }
 
@@ -471,7 +492,11 @@ export class MintService {
     const primaryAmount = calculation.directExecutionMintEnabled
       ? calculation.directExecutionMintTokens
       : calculation.totalPoolMintTokens;
+    const surplusAmount = calculation.directExecutionMintEnabled
+      ? calculation.reclaimedToolingSurplusTokens
+      : 0;
 
+    // Single atomic DB transaction writes both legs when direct execution mint is enabled
     const rpcResult = await this.repo.attestAndMintSht({
       p_work_item_id: input.work_item_id,
       p_mint_stream: calculation.mintStream,
@@ -487,31 +512,8 @@ export class MintService {
       p_proof_ref: input.proof_ref,
       p_tenant_id: input.tenant_id ?? null,
       p_project_id: input.project_id ?? null,
+      p_surplus_amount_sht: surplusAmount,
     });
-
-    let surplusAttestation: AttestAndMintRpcResult | undefined;
-    if (
-      !rpcResult.already_minted &&
-      calculation.directExecutionMintEnabled &&
-      calculation.reclaimedToolingSurplusTokens > 0
-    ) {
-      surplusAttestation = await this.repo.attestAndMintSht({
-        p_work_item_id: input.work_item_id,
-        p_mint_stream: artifactRefId ? 'ATTRIBUTED_POOL_MINT' : 'ECOSYSTEM_UPKEEP_MINT',
-        p_idempotency_key: `${cleanKey}:surplus`,
-        p_recipient_wallet_id: SYSTEM_ECOSYSTEM_POOL_WALLET,
-        p_amount_sht: calculation.reclaimedToolingSurplusTokens,
-        p_ai_cost_usd_deducted: 0,
-        p_process_efficiency_factor: calculation.processEfficiencyFactor,
-        p_neglect_multiplier: calculation.neglectMultiplier,
-        p_artifact_ref_id: null,
-        p_attributed_builder_id: attributedBuilderId,
-        p_patronage_credit_awarded: 0,
-        p_proof_ref: input.proof_ref,
-        p_tenant_id: input.tenant_id ?? null,
-        p_project_id: input.project_id ?? null,
-      });
-    }
 
     return {
       success: true,
@@ -523,7 +525,7 @@ export class MintService {
       gross_mint_tokens: calculation.grossMintTokens,
       routine_payout_tokens: calculation.routinePayoutTokens,
       reclaimed_tooling_surplus_tokens: calculation.reclaimedToolingSurplusTokens,
-      patronage_credit_awarded: patronageCreditAwarded,
+      patronage_credit_awarded: rpcResult.already_minted ? 0 : patronageCreditAwarded,
       attributed_builder_id: attributedBuilderId,
       ai_cost_usd_deducted: calculation.aiCostUsdDeducted,
       process_efficiency_factor: calculation.processEfficiencyFactor,
@@ -531,7 +533,8 @@ export class MintService {
       neglect_frozen: calculation.neglectFrozen,
       direct_execution_mint_enabled: calculation.directExecutionMintEnabled,
       excluded: false,
-      surplus_attestation: surplusAttestation,
+      surplus_amount_sht: rpcResult.already_minted ? 0 : (rpcResult.surplus_amount_sht ?? surplusAmount),
+      surplus_mint_stream: rpcResult.already_minted ? null : (rpcResult.surplus_mint_stream ?? null),
       attestation: rpcResult.attestation,
     };
   }

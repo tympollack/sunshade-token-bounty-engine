@@ -1,4 +1,5 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { ZodError } from 'zod';
 import { MintService } from './mintService';
 import {
@@ -11,6 +12,11 @@ import {
   mintServiceAuth,
   requireMintAdminAuth,
 } from './serviceAuth';
+
+export interface MintingRouterOptions {
+  rateLimitWindowMs?: number;
+  rateLimitMax?: number;
+}
 
 function readHeaderValue(req: Request, name: string): string | undefined {
   const value = req.headers[name.toLowerCase()];
@@ -32,11 +38,24 @@ function sendValidationError(res: Response, error: ZodError): void {
   });
 }
 
-export function createMintingServiceRouter(mintService: MintService): Router {
+export function createMintingServiceRouter(
+  mintService: MintService,
+  options?: MintingRouterOptions
+): Router {
   const router = Router();
+  const mintRateLimiter = rateLimit({
+    windowMs: options?.rateLimitWindowMs ?? 60_000,
+    limit: options?.rateLimitMax ?? 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'Too many requests. Please retry after the rate-limit window resets.',
+    },
+  });
 
   // Conforms to hub-admin-gateway healthcheck contract (Cache-Control: no-store)
-  router.get('/mint/health', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  router.get('/mint/health', mintRateLimiter, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const basePayload = {
@@ -64,6 +83,7 @@ export function createMintingServiceRouter(mintService: MintService): Router {
   // Authoritative work-item mint attestation endpoint
   router.post(
     '/mint/attest',
+    mintRateLimiter,
     mintServiceAuth,
     (req: Request, res: Response, next: NextFunction): void => {
       void (async () => {
@@ -91,6 +111,7 @@ export function createMintingServiceRouter(mintService: MintService): Router {
   // Cross-app universal bounty attestation endpoint (aligned with TASK-HUB-UNIVERSAL-BOUNTY-API)
   router.post(
     '/bounties/attest',
+    mintRateLimiter,
     mintServiceAuth,
     (req: Request, res: Response, next: NextFunction): void => {
       void (async () => {
@@ -129,6 +150,7 @@ export function createMintingServiceRouter(mintService: MintService): Router {
   // Admin-gated reconciliation endpoint (drains outbox + verifies supply totals)
   router.post(
     '/mint/reconcile',
+    mintRateLimiter,
     mintServiceAuth,
     requireMintAdminAuth,
     (req: Request, res: Response, next: NextFunction): void => {
