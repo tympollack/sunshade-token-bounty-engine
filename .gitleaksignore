@@ -1,2 +1,5 @@
 # Verified historical false positive: idempotency key test fixture
 3906f510faa51e12270db9c785c416920e262dca:tests/gateway-tokens.test.ts:generic-api-key:244
+# Verified false positives: synthetic test fixtures for two-person treasury approver verification
+70af1ec6bf3da59581e80627562292e4dbed4f2a:tests/audit/treasury-solvency.test.ts:generic-api-key:12
+70af1ec6bf3da59581e80627562292e4dbed4f2a:tests/audit/treasury-solvency.test.ts:generic-api-key:144
