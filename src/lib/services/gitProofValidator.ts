@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { WorkItemRecord } from '../../types';
+import type { ItemVerificationProof, WorkItemRecord } from '../../types';
 
 export type ProofVerificationTier = 'audited_production' | 'internal_unverified';
 
@@ -123,9 +123,74 @@ function parseOwnerRepo(
  */
 export function parseGitProofTarget(
   item: Pick<WorkItemRecord, 'metadata'>,
-  options?: { defaultOwner?: string; defaultRepo?: string }
+  options?: {
+    defaultOwner?: string;
+    defaultRepo?: string;
+    selectedProof?: Pick<ItemVerificationProof, 'proofType' | 'proofRef'>;
+  }
 ): GitProofTarget | null {
   const meta = item.metadata ?? {};
+  const selected = options?.selectedProof;
+
+  // 0. When caller already selected a specific proof artifact (e.g. from validateArtifactProof,
+  //    including commit_hashes / pr_urls arrays), validate THAT exact artifact first.
+  if (selected?.proofRef && selected.proofType === 'pr_url') {
+    const trimmed = selected.proofRef.trim();
+    const urlMatch = GITHUB_PR_URL_REGEX.exec(trimmed);
+    if (urlMatch) {
+      const owner = urlMatch[1];
+      const repo = urlMatch[2];
+      const pullNumber = Number(urlMatch[3]);
+      if (Number.isInteger(pullNumber) && pullNumber > 0) {
+        return {
+          owner,
+          repo,
+          pullNumber,
+          normalizedRef: `https://github.com/${owner.toLowerCase()}/${repo.toLowerCase()}/pull/${pullNumber}`,
+        };
+      }
+      return null;
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const pullNumber = Number(trimmed);
+      const repoSpec = parseOwnerRepo(
+        meta.github_repo ?? meta.repository ?? meta.repo_url ?? meta.repo,
+        options?.defaultOwner,
+        options?.defaultRepo
+      );
+      if (repoSpec && Number.isInteger(pullNumber) && pullNumber > 0) {
+        return {
+          owner: repoSpec.owner,
+          repo: repoSpec.repo,
+          pullNumber,
+          normalizedRef: `https://github.com/${repoSpec.owner.toLowerCase()}/${repoSpec.repo.toLowerCase()}/pull/${pullNumber}`,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (selected?.proofRef && selected.proofType === 'commit_sha') {
+    const shaMatch = COMMIT_SHA_CLEAN_REGEX.exec(selected.proofRef.trim());
+    if (!shaMatch) {
+      return null;
+    }
+    const sha = shaMatch[1].toLowerCase();
+    const repoSpec = parseOwnerRepo(
+      meta.github_repo ?? meta.repository ?? meta.repo_url ?? meta.repo,
+      options?.defaultOwner,
+      options?.defaultRepo
+    );
+    if (!repoSpec) {
+      return null;
+    }
+    return {
+      owner: repoSpec.owner,
+      repo: repoSpec.repo,
+      commitSha: sha,
+      normalizedRef: `${repoSpec.owner.toLowerCase()}/${repoSpec.repo.toLowerCase()}@${sha}`,
+    };
+  }
 
   // 1. Prefer explicit GitHub PR URL
   if (typeof meta.pr_url === 'string' && meta.pr_url.trim().length > 0) {
@@ -147,8 +212,32 @@ export function parseGitProofTarget(
     };
   }
 
-  // 2. Commit SHA + repository metadata
-  const rawSha = meta.commit_sha ?? meta.commit_hash;
+  // 2. Fallback to pr_urls array
+  if (Array.isArray(meta.pr_urls)) {
+    for (const rawUrl of meta.pr_urls) {
+      if (typeof rawUrl !== 'string') continue;
+      const match = GITHUB_PR_URL_REGEX.exec(rawUrl.trim());
+      if (match) {
+        const owner = match[1];
+        const repo = match[2];
+        const pullNumber = Number(match[3]);
+        if (Number.isInteger(pullNumber) && pullNumber > 0) {
+          return {
+            owner,
+            repo,
+            pullNumber,
+            normalizedRef: `https://github.com/${owner.toLowerCase()}/${repo.toLowerCase()}/pull/${pullNumber}`,
+          };
+        }
+      }
+    }
+  }
+
+  // 3. Commit SHA + repository metadata (singular or array)
+  const rawSha =
+    meta.commit_sha ??
+    meta.commit_hash ??
+    (Array.isArray(meta.commit_hashes) ? meta.commit_hashes.find((h) => typeof h === 'string') : undefined);
   if (typeof rawSha === 'string' && rawSha.trim().length > 0) {
     const shaMatch = COMMIT_SHA_CLEAN_REGEX.exec(rawSha.trim());
     if (!shaMatch) {
@@ -171,7 +260,7 @@ export function parseGitProofTarget(
     };
   }
 
-  // 3. Bare PR number + repository metadata
+  // 4. Bare PR number + repository metadata
   if (meta.pr_number !== undefined && meta.pr_number !== null) {
     const pullNumber = Number(meta.pr_number);
     if (Number.isInteger(pullNumber) && pullNumber > 0) {
@@ -264,6 +353,36 @@ export class SupabaseAttestationReplayChecker implements AttestationReplayChecke
           return true;
         }
       }
+
+      // Also check public.hub_tokens_ledger where POST /api/v1/mint/efficiency records proofs
+      const ledgerFilters: Array<Record<string, string>> = [
+        { proof_ref: candidate },
+        { canonical_proof_ref: candidate },
+      ];
+      for (const metaFilter of ledgerFilters) {
+        const { data: byLedger, error: ledgerErr } = await this.client
+          .from('hub_tokens_ledger')
+          .select('id, metadata')
+          .contains('metadata', metaFilter)
+          .limit(5);
+
+        if (ledgerErr && ledgerErr.code !== '42P01' && ledgerErr.code !== 'PGRST205') {
+          throw new Error(`Replay check failed on hub_tokens_ledger: ${ledgerErr.message}`);
+        }
+
+        if (Array.isArray(byLedger)) {
+          const collision = byLedger.find((row) => {
+            const existingItemId =
+              row.metadata && typeof row.metadata === 'object'
+                ? String((row.metadata as Record<string, unknown>).work_item_id || '')
+                : '';
+            return !workItemId || existingItemId !== workItemId;
+          });
+          if (collision) {
+            return true;
+          }
+        }
+      }
     }
 
     return false;
@@ -307,12 +426,15 @@ function matchesClaimantIdentity(
 export async function validateGitProof(
   item: Pick<WorkItemRecord, 'id' | 'metadata'>,
   claimant?: ClaimantIdentity,
-  options?: GitProofValidatorOptions
+  options?: GitProofValidatorOptions & {
+    selectedProof?: Pick<ItemVerificationProof, 'proofType' | 'proofRef'>;
+  }
 ): Promise<GitProofValidationResult> {
   const checks = emptyChecks();
   const target = parseGitProofTarget(item, {
     defaultOwner: options?.defaultOwner ?? process.env.GITHUB_DEFAULT_OWNER,
     defaultRepo: options?.defaultRepo ?? process.env.GITHUB_DEFAULT_REPO,
+    selectedProof: options?.selectedProof,
   });
 
   if (!target) {
@@ -413,19 +535,9 @@ export async function validateGitProof(
           : undefined;
       resolvedAuthorLogin =
         typeof prRes.json.user?.login === 'string' ? prRes.json.user.login : null;
-
-      if (resolvedSha) {
-        const mergeCommitRes = await githubGet(`${repoPath}/commits/${encodeURIComponent(resolvedSha)}`);
-        if (mergeCommitRes.ok && mergeCommitRes.json) {
-          resolvedAuthorEmail =
-            typeof mergeCommitRes.json.commit?.author?.email === 'string'
-              ? mergeCommitRes.json.commit.author.email
-              : null;
-          if (!resolvedAuthorLogin && typeof mergeCommitRes.json.author?.login === 'string') {
-            resolvedAuthorLogin = mergeCommitRes.json.author.login;
-          }
-        }
-      }
+      // Do NOT pull email from merge_commit_sha: the merger may be a different maintainer
+      // than the PR author. Match PR authorship via the PR author's GitHub login instead.
+      resolvedAuthorEmail = null;
     } else if (target.commitSha) {
       // Commit verification path
       const commitRes = await githubGet(`${repoPath}/commits/${encodeURIComponent(target.commitSha)}`);

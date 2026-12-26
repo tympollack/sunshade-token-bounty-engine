@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
+import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { processEscrowWaterfall } from '../../core/exchangeService';
 import { LedgerGateway } from '../../db/ledgerGateway';
@@ -8,6 +9,7 @@ import {
   calculateTreasurySolvency,
   fetchLiveTreasurySupplyAndFreeze,
   validateTwoPersonTreasuryAction,
+  type ApproverKeyVerifier,
 } from '../../lib/audit/treasurySolvency';
 
 export type TreasurySupplyLoader = () => Promise<{
@@ -19,6 +21,9 @@ export type TreasurySupplyLoader = () => Promise<{
 
 export interface CreateEscrowRouterOptions {
   treasurySupplyLoader?: TreasurySupplyLoader;
+  approverKeyVerifier?: ApproverKeyVerifier;
+  rateLimitWindowMs?: number;
+  rateLimitMax?: number;
 }
 
 function timingSafeStringEqual(a: string, b: string): boolean {
@@ -30,23 +35,19 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+/**
+ * Strictly requires a configured ADMIN_OVERRIDE_KEY matching x-admin-key in constant time.
+ * Always fails closed when unconfigured (no header-claim or dev hardcoded-key fallbacks).
+ */
 function isAuthorizedTreasuryAdmin(req: Request): boolean {
-  const adminKey = req.headers['x-admin-key'] as string | undefined;
+  const adminKey = req.headers['x-admin-key'];
   const configuredAdminKey = process.env.ADMIN_OVERRIDE_KEY;
 
-  if (configuredAdminKey) {
-    return Boolean(adminKey && timingSafeStringEqual(adminKey, configuredAdminKey));
+  if (!configuredAdminKey || typeof adminKey !== 'string' || adminKey.length === 0) {
+    return false;
   }
 
-  if (process.env.NODE_ENV !== 'production') {
-    return (
-      adminKey === 'sunshade-test-admin-key' ||
-      req.headers['x-admin-override'] === 'true' ||
-      req.headers['x-role'] === 'admin'
-    );
-  }
-
-  return false;
+  return timingSafeStringEqual(adminKey, configuredAdminKey);
 }
 
 const EscrowWaterfallSchema = z.object({
@@ -77,7 +78,9 @@ const RedemptionWindowActionSchema = z.object({
   action: z.enum(['open_redemption_window', 'trigger_payout_batch']),
   period: z.string().regex(/^\d{4}-\d{2}$/, 'Period must be in YYYY-MM format'),
   initiatorAdminId: z.string().trim().min(1),
+  initiatorKey: z.string().trim().min(1),
   confirmerAdminId: z.string().trim().min(1),
+  confirmerKey: z.string().trim().min(1),
   reason: z.string().trim().max(500).optional(),
 });
 
@@ -86,6 +89,16 @@ export function createEscrowRouter(
   options?: CreateEscrowRouterOptions
 ): Router {
   const router = Router();
+  const treasuryRateLimiter = rateLimit({
+    windowMs: options?.rateLimitWindowMs ?? 60_000,
+    limit: options?.rateLimitMax ?? 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'Too many treasury requests. Please retry after the rate-limit window resets.',
+    },
+  });
   const loadSupply: TreasurySupplyLoader =
     options?.treasurySupplyLoader ??
     (() => fetchLiveTreasurySupplyAndFreeze(getSupabaseAdmin()));
@@ -123,8 +136,8 @@ export function createEscrowRouter(
     });
   });
 
-  // Real-time Treasury Escrow Solvency Radar snapshot (admin-gated, zero mock data)
-  router.get('/solvency', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  // Real-time Treasury Escrow Solvency Radar snapshot (admin-gated, rate-limited, zero mock data)
+  router.get('/solvency', treasuryRateLimiter, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       if (!isAuthorizedTreasuryAdmin(req)) {
         res.status(403).json({
@@ -168,8 +181,8 @@ export function createEscrowRouter(
     }
   });
 
-  // Two-person confirmed treasury redemption actions (blocked when ledger reconciliation freeze is active)
-  router.post('/redemption-window', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  // Two-person confirmed treasury redemption actions (rate-limited, blocked when frozen)
+  router.post('/redemption-window', treasuryRateLimiter, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       if (!isAuthorizedTreasuryAdmin(req)) {
         res.status(403).json({
@@ -190,7 +203,11 @@ export function createEscrowRouter(
       }
 
       const live = await loadSupply();
-      const check = validateTwoPersonTreasuryAction(parsed.data, live.redemptionEpochFrozen);
+      const check = validateTwoPersonTreasuryAction(
+        parsed.data,
+        live.redemptionEpochFrozen,
+        options?.approverKeyVerifier
+      );
       if (!check.permitted) {
         res.status(check.statusCode).json({
           success: false,

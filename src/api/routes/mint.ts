@@ -20,15 +20,56 @@ import {
   type ClaimantIdentity,
   type GitProofValidationResult,
 } from '../../lib/services/gitProofValidator';
-import type { WorkItemRecord, MintEfficiencyResult } from '../../types';
+import type { ItemVerificationProof, WorkItemRecord, MintEfficiencyResult } from '../../types';
 
 export type GitProofValidatorFn = (
   item: WorkItemRecord,
-  claimant?: ClaimantIdentity
+  claimant?: ClaimantIdentity,
+  selectedProof?: Pick<ItemVerificationProof, 'proofType' | 'proofRef'>
 ) => Promise<GitProofValidationResult>;
+
+export type ClaimantIdentityResolverFn = (
+  userId: string
+) => Promise<ClaimantIdentity | null>;
 
 export interface CreateMintRouterOptions {
   gitProofValidator?: GitProofValidatorFn;
+  claimantIdentityResolver?: ClaimantIdentityResolverFn;
+}
+
+async function resolveServerClaimantIdentity(userId: string): Promise<ClaimantIdentity | null> {
+  const client = getSupabaseAdmin();
+  let email: string | null = null;
+  let githubUsername: string | null = null;
+
+  try {
+    const { data: userRes } = await client.auth.admin.getUserById(userId);
+    const user = userRes?.user;
+    if (user) {
+      email = typeof user.email === 'string' ? user.email : null;
+      const ghIdentity = Array.isArray(user.identities)
+        ? user.identities.find((id) => id.provider === 'github')
+        : undefined;
+      const ghData = ghIdentity?.identity_data as Record<string, unknown> | undefined;
+      if (typeof ghData?.user_name === 'string' && ghData.user_name.trim().length > 0) {
+        githubUsername = ghData.user_name.trim();
+      } else if (typeof ghData?.preferred_username === 'string' && ghData.preferred_username.trim().length > 0) {
+        githubUsername = ghData.preferred_username.trim();
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (!githubUsername && !email) {
+    return null;
+  }
+
+  return {
+    userId,
+    githubUsername,
+    email,
+  };
 }
 
 function isUniqueConstraintViolation(err: any): boolean {
@@ -58,8 +99,6 @@ const MintEfficiencySchema = z.object({
     updated_at: z.string().optional(),
   }),
   claimantUserId: z.string().optional(),
-  claimantGithubUsername: z.string().optional(),
-  claimantEmail: z.string().email().optional(),
   systemPoolUserId: z.string().optional(),
   neglectMultiplier: z.number().optional(),
   vested: z.boolean().optional(),
@@ -94,13 +133,16 @@ export function createMintRouter(
       return options.gitProofValidator;
     }
     if (String(process.env.ENABLE_GIT_PROOF_VERIFICATION ?? 'false').toLowerCase() === 'true') {
-      return (item, claimant) =>
+      return (item, claimant, selectedProof) =>
         validateGitProof(item, claimant, {
           supabaseClient: getSupabaseAdmin(),
+          selectedProof,
         });
     }
     return undefined;
   };
+  const resolveClaimantIdentity: ClaimantIdentityResolverFn =
+    options?.claimantIdentityResolver ?? resolveServerClaimantIdentity;
 
   router.post('/efficiency', async (req: Request, res: Response): Promise<void> => {
     const parsed = MintEfficiencySchema.parse(req.body);
@@ -300,12 +342,34 @@ export function createMintRouter(
 
     // Cryptographic GitHub Commit / PR Proof Verification Hook (Anti-Sybil)
     let verificationTier: 'audited_production' | 'internal_unverified' | undefined;
+    let verifiedCanonicalRef: string | undefined;
     const gitProofValidator = resolveGitProofValidator();
     if (gitProofValidator && (proof.proofType === 'commit_sha' || proof.proofType === 'pr_url')) {
-      const gitCheck = await gitProofValidator(item, {
-        userId: claimantId,
-        githubUsername: parsed.claimantGithubUsername ?? (item.metadata?.author_github_login as string | undefined),
-        email: parsed.claimantEmail ?? (item.metadata?.author_email as string | undefined),
+      // Never trust caller-supplied GitHub handle or email claims; resolve server-side from recipient userId.
+      const boundClaimant = await resolveClaimantIdentity(claimantId);
+      if (!boundClaimant || (!boundClaimant.githubUsername && !boundClaimant.email)) {
+        res.json({
+          success: true,
+          workItemId: item.id,
+          tenantId: item.tenant_id,
+          projectId: item.project_id,
+          claimantUserId: claimantId,
+          systemPoolUserId: systemPoolId,
+          isEligibleForUpkeep: true,
+          isEligibleForBounty: false,
+          upkeepTokensMinted: upkeepTokensMinted,
+          bountyTokensMinted: 0,
+          proof,
+          verificationTier: 'internal_unverified',
+          reason:
+            'No server-verified GitHub identity or email is linked to the claimant profile; downgraded to internal_unverified.',
+        } satisfies MintEfficiencyResult);
+        return;
+      }
+
+      const gitCheck = await gitProofValidator(item, boundClaimant, {
+        proofType: proof.proofType,
+        proofRef: proof.proofRef,
       });
       verificationTier = gitCheck.verificationTier;
       if (!gitCheck.verified) {
@@ -326,6 +390,7 @@ export function createMintRouter(
         } satisfies MintEfficiencyResult);
         return;
       }
+      verifiedCanonicalRef = gitCheck.target?.normalizedRef ?? gitCheck.resolvedSha;
     }
 
     let personalTokensMinted = 0;
@@ -343,7 +408,8 @@ export function createMintRouter(
             project_id: item.project_id,
             tenant_id: item.tenant_id,
             proof_type: proof.proofType,
-            proof_ref: proof.proofRef,
+            proof_ref: verifiedCanonicalRef ?? proof.proofRef,
+            ...(verifiedCanonicalRef ? { canonical_proof_ref: verifiedCanonicalRef } : {}),
             neglect_multiplier: multiplier,
           }
         );

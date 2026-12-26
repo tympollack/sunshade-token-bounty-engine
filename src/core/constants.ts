@@ -19,6 +19,15 @@ export const NEGLECT_THRESHOLD_DAYS = 7; // Days without activity before multipl
 export const UTILITY_BONUS_RATIO = 1.25; // 25% internal utility conversion bonus
 
 export const SYSTEM_ECOSYSTEM_POOL_USER_ID = '00000000-0000-0000-0000-000000000001';
+export const CANONICAL_SYSTEM_ECOSYSTEM_POOL_UUID = '00000000-0000-0000-0000-000000000000';
+export const SYSTEM_ECOSYSTEM_POOL_IDS = new Set<string>([
+  CANONICAL_SYSTEM_ECOSYSTEM_POOL_UUID,
+  SYSTEM_ECOSYSTEM_POOL_USER_ID,
+]);
+
+export function isSystemEcosystemPoolWallet(userId: string): boolean {
+  return SYSTEM_ECOSYSTEM_POOL_IDS.has(userId.trim().toLowerCase());
+}
 
 export const IRS_1099_NEC_THRESHOLD_CENTS = 59900; // $599.00 tax compliance gate
 

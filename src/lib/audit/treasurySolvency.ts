@@ -1,7 +1,7 @@
-import { TOKEN_PER_HOUR } from '../../core/constants';
+import crypto from 'crypto';
+import { TOKEN_PER_HOUR, isSystemEcosystemPoolWallet } from '../../core/constants';
 import {
   REDEMPTION_EPOCH_FREEZE_FLAG_KEY,
-  SYSTEM_ECOSYSTEM_POOL_UUID,
   toBigIntExact,
 } from './reconcileLedger';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -99,6 +99,7 @@ export function calculateTreasurySolvency(input: TreasurySolvencyInput): Treasur
 
   if (input.redemptionEpochFrozen) {
     healthBand = 'red';
+    proRataQueueActive = false;
   }
 
   const totalUnburnedTokens =
@@ -128,7 +129,9 @@ export interface TwoPersonActionRequest {
   action: TreasuryAdminActionType;
   period: string;
   initiatorAdminId: string;
+  initiatorKey: string;
   confirmerAdminId: string;
+  confirmerKey: string;
   reason?: string;
 }
 
@@ -138,12 +141,59 @@ export interface TwoPersonValidationResult {
   reason?: string;
 }
 
+export type ApproverKeyVerifier = (adminId: string, providedKey: string) => boolean;
+
+function timingSafeSecretEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 /**
- * Enforces two-person confirmation and ledger-freeze lock on high-impact treasury actions.
+ * Loads distinct administrator approval keys from TREASURY_APPROVER_KEYS JSON map
+ * (`{"admin-a":"<secret-a>","admin-b":"<secret-b>"}`). Fails closed when unset or malformed.
+ */
+export function buildEnvApproverKeyVerifier(
+  rawJson: string | undefined = process.env.TREASURY_APPROVER_KEYS
+): ApproverKeyVerifier {
+  let keyMap: Record<string, string> = {};
+  if (rawJson && rawJson.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [adminId, secret] of Object.entries(parsed)) {
+          if (typeof secret === 'string' && secret.trim().length >= 16) {
+            keyMap[adminId.trim().toLowerCase()] = secret;
+          }
+        }
+      }
+    } catch {
+      keyMap = {};
+    }
+  }
+
+  return (adminId: string, providedKey: string): boolean => {
+    const normalizedId = adminId.trim().toLowerCase();
+    const expected = keyMap[normalizedId];
+    if (!expected || !providedKey) {
+      return false;
+    }
+    return timingSafeSecretEqual(providedKey, expected);
+  };
+}
+
+/**
+ * Enforces independently authenticated two-person confirmation and ledger-freeze lock
+ * on high-impact treasury actions. Single callers cannot supply two IDs without both
+ * distinct administrators' valid secrets.
  */
 export function validateTwoPersonTreasuryAction(
   req: TwoPersonActionRequest,
-  redemptionEpochFrozen: boolean
+  redemptionEpochFrozen: boolean,
+  verifyApproverKey?: ApproverKeyVerifier
 ): TwoPersonValidationResult {
   if (redemptionEpochFrozen) {
     return {
@@ -155,12 +205,15 @@ export function validateTwoPersonTreasuryAction(
 
   const initiator = req.initiatorAdminId.trim();
   const confirmer = req.confirmerAdminId.trim();
+  const initiatorKey = (req.initiatorKey || '').trim();
+  const confirmerKey = (req.confirmerKey || '').trim();
 
-  if (!initiator || !confirmer) {
+  if (!initiator || !confirmer || !initiatorKey || !confirmerKey) {
     return {
       permitted: false,
       statusCode: 400,
-      reason: 'Both initiatorAdminId and confirmerAdminId are required for two-person confirmation.',
+      reason:
+        'initiatorAdminId, initiatorKey, confirmerAdminId, and confirmerKey are all required for two-person confirmation.',
     };
   }
 
@@ -169,6 +222,31 @@ export function validateTwoPersonTreasuryAction(
       permitted: false,
       statusCode: 403,
       reason: 'Two-person confirmation requires two distinct administrators (initiatorAdminId !== confirmerAdminId).',
+    };
+  }
+
+  if (timingSafeSecretEqual(initiatorKey, confirmerKey)) {
+    return {
+      permitted: false,
+      statusCode: 403,
+      reason: 'Two-person confirmation requires distinct credentials for each approving administrator.',
+    };
+  }
+
+  const verifier = verifyApproverKey ?? buildEnvApproverKeyVerifier();
+  if (!verifier(initiator, initiatorKey)) {
+    return {
+      permitted: false,
+      statusCode: 403,
+      reason: 'Initiating administrator credential verification failed.',
+    };
+  }
+
+  if (!verifier(confirmer, confirmerKey)) {
+    return {
+      permitted: false,
+      statusCode: 403,
+      reason: 'Confirming administrator credential verification failed.',
     };
   }
 
@@ -213,7 +291,7 @@ export async function fetchLiveTreasurySupplyAndFreeze(
       const pending = toBigIntExact(w.rebate_units_pending, 'rebate_units_pending');
       const utility = toBigIntExact(w.utility_balance, 'utility_balance');
       utilityTokens += utility;
-      if (w.user_id === SYSTEM_ECOSYSTEM_POOL_UUID) {
+      if (isSystemEcosystemPoolWallet(w.user_id)) {
         poolEscrowTokens += vested + pending;
       } else {
         circulatingRebateTokens += vested + pending;

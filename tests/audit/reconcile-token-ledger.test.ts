@@ -262,4 +262,74 @@ describe('Ledger Invariant Reconciliation Engine [TASK-TBE-AUDIT-BALANCE-INVARIA
     expect(snapshot.rowCounts).toEqual({ attestations: 3, wallets: 2, ledgerEntries: 3 });
     expect(report.balanced).toBe(true);
   });
+
+  it('counts legacy SYSTEM_ECOSYSTEM_POOL_USER_ID (0001) as pool escrow, not circulating supply', async () => {
+    const mockTables: Record<string, any[]> = {
+      efficiency_mint_attestations: [],
+      user_token_wallets: [
+        {
+          user_id: '00000000-0000-0000-0000-000000000001',
+          utility_balance: '0',
+          rebate_balance_vested: '3000',
+          rebate_units_pending: '0',
+          lifetime_rebate_minted: '3000',
+          prestige_overflow_donated: '0',
+        },
+      ],
+      hub_tokens_ledger: [
+        {
+          token_class: 'work_rebate_token',
+          transaction_type: 'SYSTEM_BOUNTY_ESCROW',
+          amount: '3000',
+          metadata: { stream: 'triage_upkeep' },
+        },
+      ],
+    };
+
+    const client = {
+      from: (table: string) => {
+        const builder: any = {
+          select: () => builder,
+          order: () => builder,
+          range: async (from: number, to: number) => ({
+            data: (mockTables[table] || []).slice(from, to + 1),
+            error: null,
+          }),
+          upsert: async () => ({ error: null }),
+        };
+        return builder;
+      },
+      rpc: async () => ({ data: { available: false }, error: null }),
+    };
+
+    const adapter = new SupabaseLedgerAuditAdapter(client as any);
+    const snapshot = await adapter.fetchSnapshot();
+    expect(snapshot.walletSystemPoolRebate).toBe(3000n);
+    expect(snapshot.walletCirculatingRebate).toBe(0n);
+    expect(snapshot.singleSnapshotConsistent).toBe(false);
+  });
+
+  it('does not auto-freeze redemptions on multi-read snapshot skew when single-snapshot RPC is absent', async () => {
+    const skewed = makeCleanSnapshot({
+      walletCirculatingRebate: 48000n,
+      ledgerRebateMintedExclOverflow: 103000n,
+      rpcSupplyReconciliation: undefined,
+      singleSnapshotConsistent: false,
+    });
+    const { adapter, freezeSpy } = makeMockAdapter(skewed);
+    const fetchSpy = vi.fn();
+
+    const report = await runLedgerReconciliation({
+      adapter,
+      alertOptions: {
+        discordWebhookUrl: 'https://discord.com/api/webhooks/test/skew',
+        fetchFn: fetchSpy as unknown as typeof fetch,
+      },
+    });
+
+    expect(report.balanced).toBe(false);
+    expect(report.snapshotSkewWarning).toBe(true);
+    expect(freezeSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

@@ -1,7 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '../../db/supabaseClient';
+import {
+  CANONICAL_SYSTEM_ECOSYSTEM_POOL_UUID,
+  isSystemEcosystemPoolWallet,
+} from '../../core/constants';
 
-export const SYSTEM_ECOSYSTEM_POOL_UUID = '00000000-0000-0000-0000-000000000000';
+export const SYSTEM_ECOSYSTEM_POOL_UUID = CANONICAL_SYSTEM_ECOSYSTEM_POOL_UUID;
 export const REDEMPTION_EPOCH_FREEZE_FLAG_KEY = 'token_redemption_epoch_frozen';
 
 export interface LedgerAuditSnapshot {
@@ -45,6 +49,12 @@ export interface LedgerAuditSnapshot {
     drift: bigint;
     invariantBalanced: boolean;
   };
+  /**
+   * True when snapshot figures originate from a single atomic database snapshot
+   * (e.g. server-side SQL RPC). False when assembled from multiple PostgREST reads
+   * that could observe concurrent mint commits between requests.
+   */
+  singleSnapshotConsistent?: boolean;
   /** Row counts inspected during snapshot collection (transparency against truncation). */
   rowCounts: {
     attestations: number;
@@ -100,6 +110,8 @@ export interface ReconciliationReport {
   };
   invariants: InvariantCheckResult[];
   discrepancies: InvariantCheckResult[];
+  /** True when multi-request reads may have observed concurrent writes; avoids false automatic freezes. */
+  snapshotSkewWarning?: boolean;
   rowCounts: LedgerAuditSnapshot['rowCounts'];
   alerts: DiscrepancyAlertResult;
   redemptionFreeze: RedemptionFreezeResult;
@@ -526,7 +538,7 @@ export class SupabaseLedgerAuditAdapter implements LedgerAuditAdapter {
       walletPrestigeOverflowDonated += overflow;
       walletUtilityBalance += utility;
 
-      if (w.user_id === SYSTEM_ECOSYSTEM_POOL_UUID) {
+      if (isSystemEcosystemPoolWallet(w.user_id)) {
         walletSystemPoolRebate += vested + pending;
       } else {
         walletCirculatingRebate += vested + pending;
@@ -627,6 +639,7 @@ export class SupabaseLedgerAuditAdapter implements LedgerAuditAdapter {
       ledgerUtilityMinted,
       pendingEscrowTokens: 0n,
       rpcSupplyReconciliation,
+      singleSnapshotConsistent: Boolean(rpcSupplyReconciliation?.available),
       rowCounts: {
         attestations: attestations.length,
         wallets: wallets.length,
@@ -684,6 +697,12 @@ export interface RunReconciliationOptions {
   adapter?: LedgerAuditAdapter;
   dryRun?: boolean;
   freezeOnDiscrepancy?: boolean;
+  /**
+   * When false (default), automatic redemption freezes only trigger on discrepancies
+   * confirmed by a single atomic database snapshot (preventing false freezes caused by
+   * concurrent mint commits between separate PostgREST table reads).
+   */
+  allowMultiReadFreeze?: boolean;
   alertOnDiscrepancy?: boolean;
   alertOptions?: AlertDispatchOptions;
 }
@@ -698,12 +717,22 @@ export async function runLedgerReconciliation(
   const adapter = options?.adapter ?? new SupabaseLedgerAuditAdapter();
   const dryRun = options?.dryRun === true;
   const freezeOnDiscrepancy = options?.freezeOnDiscrepancy !== false;
+  const allowMultiReadFreeze = options?.allowMultiReadFreeze === true;
   const alertOnDiscrepancy = options?.alertOnDiscrepancy !== false;
 
   const snapshot = await adapter.fetchSnapshot();
   const invariants = evaluateLedgerInvariants(snapshot);
   const discrepancies = invariants.filter((i) => !i.passed);
   const balanced = discrepancies.length === 0;
+  const rpcCheck = invariants.find((i) => i.id === 'rpc_supply_reconciliation');
+  const singleSnapshotConfirmedDiscrepancy =
+    snapshot.singleSnapshotConsistent === undefined
+      ? true
+      : rpcCheck
+      ? !rpcCheck.passed
+      : snapshot.singleSnapshotConsistent;
+  const snapshotSkewWarning =
+    !balanced && !singleSnapshotConfirmedDiscrepancy && snapshot.singleSnapshotConsistent === false;
 
   const totalRebateMintedInclOverflow =
     snapshot.ledgerRebateMintedExclOverflow + snapshot.ledgerPrestigeOverflowMinted;
@@ -729,6 +758,7 @@ export async function runLedgerReconciliation(
     },
     invariants,
     discrepancies,
+    ...(snapshotSkewWarning ? { snapshotSkewWarning: true } : {}),
     rowCounts: snapshot.rowCounts,
     alerts: {},
     redemptionFreeze: {
@@ -739,10 +769,12 @@ export async function runLedgerReconciliation(
   };
 
   if (!balanced && !dryRun) {
-    if (freezeOnDiscrepancy) {
+    const shouldFreeze =
+      freezeOnDiscrepancy && (singleSnapshotConfirmedDiscrepancy || allowMultiReadFreeze);
+    if (shouldFreeze) {
       try {
         report.redemptionFreeze = await adapter.freezeRedemptionEpoch(
-          `Automatic freeze triggered by ${discrepancies.length} ledger invariant violation(s) at ${snapshot.capturedAt}.`,
+          `Automatic freeze triggered by ${discrepancies.length} ledger invariant violation(s) at ${snapshot.capturedAt}. Manual admin review required to clear.`,
           report
         );
       } catch (err) {
@@ -755,7 +787,7 @@ export async function runLedgerReconciliation(
       }
     }
 
-    if (alertOnDiscrepancy) {
+    if (alertOnDiscrepancy && (singleSnapshotConfirmedDiscrepancy || allowMultiReadFreeze)) {
       report.alerts = await dispatchDiscrepancyAlerts(report, options?.alertOptions);
     }
   }

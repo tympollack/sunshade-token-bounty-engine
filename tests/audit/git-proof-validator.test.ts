@@ -207,6 +207,11 @@ describe('GitHub Proof-of-Work Validator [TASK-TBE-AUDIT-GIT-PROOF-CHECK]', () =
     const app = createApp({
       skipAuth: true,
       gateway: fakeGateway as any,
+      claimantIdentityResolver: async () => ({
+        userId: 'usr-spoof',
+        githubUsername: 'tympollack',
+        email: 'tympollack@example.com',
+      }),
       gitProofValidator: async () => ({
         verified: false,
         verificationTier: 'internal_unverified',
@@ -247,29 +252,46 @@ describe('GitHub Proof-of-Work Validator [TASK-TBE-AUDIT-GIT-PROOF-CHECK]', () =
     expect(creditSpy.mock.calls[0][4].stream).toBe('triage_upkeep');
   });
 
-  it('detects collisions across other work items in SupabaseAttestationReplayChecker', async () => {
+  it('detects collisions across other work items in SupabaseAttestationReplayChecker (attestations and ledger)', async () => {
     const mockClient = {
-      from: () => ({
+      from: (table: string) => ({
         select: () => ({
           eq: () => ({
             limit: async () => ({
-              data: [{ id: 'att-99', work_item_id: 'task-original', work_item_ref: 'task-original' }],
+              data:
+                table === 'efficiency_mint_attestations'
+                  ? [{ id: 'att-99', work_item_id: 'task-original', work_item_ref: 'task-original' }]
+                  : [],
               error: null,
             }),
           }),
-          contains: () => ({
-            limit: async () => ({ data: [], error: null }),
+          contains: (_col: string, filter: Record<string, string>) => ({
+            limit: async () => ({
+              data:
+                table === 'hub_tokens_ledger' &&
+                (filter.proof_ref === 'deadbeef1234' || filter.canonical_proof_ref === 'deadbeef1234')
+                  ? [{ id: 'led-1', metadata: { work_item_id: 'task-ledger-orig', proof_ref: 'deadbeef1234' } }]
+                  : [],
+              error: null,
+            }),
           }),
         }),
       }),
     };
 
     const checker = new SupabaseAttestationReplayChecker(mockClient as any);
-    // Different work item citing same SHA -> replay collision
+    // Different work item citing same SHA in attestations -> replay collision
     expect(
       await checker.hasPriorAttestation(
         'tympollack/sunshade-token-bounty-engine@a1b2c3d4e5f6',
         'task-duplicate'
+      )
+    ).toBe(true);
+    // Different work item citing same SHA already paid in hub_tokens_ledger -> replay collision
+    expect(
+      await checker.hasPriorAttestation(
+        'tympollack/sunshade-token-bounty-engine@deadbeef1234',
+        'task-other'
       )
     ).toBe(true);
     // Same work item re-checked -> not a collision
@@ -279,5 +301,109 @@ describe('GitHub Proof-of-Work Validator [TASK-TBE-AUDIT-GIT-PROOF-CHECK]', () =
         'task-original'
       )
     ).toBe(false);
+  });
+
+  it('supports commit_hashes/pr_urls arrays and honors selectedProof precedence', () => {
+    const shaFromArray = 'abcdef0123456789abcdef0123456789abcdef01';
+    expect(
+      parseGitProofTarget(
+        {
+          metadata: {
+            commit_hashes: [shaFromArray],
+            github_repo: 'tympollack/sunshade-token-bounty-engine',
+          },
+        },
+        { selectedProof: { proofType: 'commit_sha', proofRef: shaFromArray } }
+      )
+    ).toEqual({
+      owner: 'tympollack',
+      repo: 'sunshade-token-bounty-engine',
+      commitSha: shaFromArray,
+      normalizedRef: `tympollack/sunshade-token-bounty-engine@${shaFromArray}`,
+    });
+
+    // Mixed commit + PR: selectedProof wins so verified artifact matches persisted artifact
+    expect(
+      parseGitProofTarget(
+        {
+          metadata: {
+            commit_sha: shaFromArray,
+            pr_url: 'https://github.com/tympollack/sunshade-token-bounty-engine/pull/99',
+            github_repo: 'tympollack/sunshade-token-bounty-engine',
+          },
+        },
+        { selectedProof: { proofType: 'commit_sha', proofRef: shaFromArray } }
+      )?.commitSha
+    ).toBe(shaFromArray);
+  });
+
+  it('does not infer PR author email from merge_commit_sha (BUG_0004)', async () => {
+    const fetchFn = makeGitHubFetch({
+      '/repos/tympollack/sunshade-token-bounty-engine': { body: { default_branch: 'main' } },
+      '/repos/tympollack/sunshade-token-bounty-engine/pulls/55': {
+        body: {
+          merged: true,
+          base: { ref: 'main' },
+          merge_commit_sha: '9999999999999999999999999999999999999999',
+          user: { login: 'alice' },
+        },
+      },
+      '/repos/tympollack/sunshade-token-bounty-engine/commits/9999999999999999999999999999999999999999': {
+        body: {
+          author: { login: 'bob-maintainer' },
+          commit: { author: { email: 'bob@example.com' } },
+        },
+      },
+    });
+
+    // Email-only claimant matching the merger (bob) must NOT match Alice's PR
+    const res = await validateGitProof(
+      {
+        id: 'task-pr-merger',
+        metadata: { pr_url: 'https://github.com/tympollack/sunshade-token-bounty-engine/pull/55' },
+      },
+      { email: 'bob@example.com' },
+      { fetchFn, replayChecker: cleanReplayChecker }
+    );
+    expect(res.verified).toBe(false);
+    expect(res.resolvedAuthorEmail).toBeNull();
+    expect(res.verificationTier).toBe('internal_unverified');
+  });
+
+  it('blocks bounty when server-side claimant identity resolver returns null (ignores caller claims)', async () => {
+    const creditSpy = vi.fn();
+    const validatorSpy = vi.fn();
+    const fakeGateway = {
+      findExistingWorkItemAward: vi.fn(async () => false),
+      creditWorkRebate: creditSpy,
+    };
+
+    const app = createApp({
+      skipAuth: true,
+      gateway: fakeGateway as any,
+      claimantIdentityResolver: async () => null,
+      gitProofValidator: validatorSpy,
+    });
+
+    const res = await request(app)
+      .post('/api/v1/mint/efficiency')
+      .set('x-user-id', 'usr-unlinked')
+      .send({
+        item: {
+          id: 'task-unlinked-1',
+          status: 'complete',
+          assignee_id: 'usr-unlinked',
+          metadata: {
+            commit_sha: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+            author_github_login: 'spoofed-owner',
+            bounty_hours: 1.0,
+          },
+        },
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.isEligibleForBounty).toBe(false);
+    expect(res.body.verificationTier).toBe('internal_unverified');
+    expect(validatorSpy).not.toHaveBeenCalled();
   });
 });
