@@ -116,6 +116,7 @@ export interface MintEfficiencyResult {
   bountyTokensMinted: number;
   upkeepTokensMinted: number;
   proof?: ItemVerificationProof;
+  verificationTier?: 'audited_production' | 'internal_unverified';
   reason?: string;
   walletState?: UserTokenWallet;
 }

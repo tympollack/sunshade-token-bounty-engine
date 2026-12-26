@@ -14,7 +14,22 @@ import {
   MAX_NEGLECT_MULTIPLIER,
 } from '../../core/constants';
 import { LedgerGateway, DatabaseError } from '../../db/ledgerGateway';
+import { getSupabaseAdmin } from '../../db/supabaseClient';
+import {
+  validateGitProof,
+  type ClaimantIdentity,
+  type GitProofValidationResult,
+} from '../../lib/services/gitProofValidator';
 import type { WorkItemRecord, MintEfficiencyResult } from '../../types';
+
+export type GitProofValidatorFn = (
+  item: WorkItemRecord,
+  claimant?: ClaimantIdentity
+) => Promise<GitProofValidationResult>;
+
+export interface CreateMintRouterOptions {
+  gitProofValidator?: GitProofValidatorFn;
+}
 
 function isUniqueConstraintViolation(err: any): boolean {
   if (!err) return false;
@@ -43,6 +58,8 @@ const MintEfficiencySchema = z.object({
     updated_at: z.string().optional(),
   }),
   claimantUserId: z.string().optional(),
+  claimantGithubUsername: z.string().optional(),
+  claimantEmail: z.string().email().optional(),
   systemPoolUserId: z.string().optional(),
   neglectMultiplier: z.number().optional(),
   vested: z.boolean().optional(),
@@ -67,8 +84,23 @@ function isAuthorizedAdminOrService(req: Request): boolean {
   return false;
 }
 
-export function createMintRouter(gateway: LedgerGateway): Router {
+export function createMintRouter(
+  gateway: LedgerGateway,
+  options?: CreateMintRouterOptions
+): Router {
   const router = Router();
+  const resolveGitProofValidator = (): GitProofValidatorFn | undefined => {
+    if (options?.gitProofValidator) {
+      return options.gitProofValidator;
+    }
+    if (String(process.env.ENABLE_GIT_PROOF_VERIFICATION ?? 'false').toLowerCase() === 'true') {
+      return (item, claimant) =>
+        validateGitProof(item, claimant, {
+          supabaseClient: getSupabaseAdmin(),
+        });
+    }
+    return undefined;
+  };
 
   router.post('/efficiency', async (req: Request, res: Response): Promise<void> => {
     const parsed = MintEfficiencySchema.parse(req.body);
@@ -266,6 +298,36 @@ export function createMintRouter(gateway: LedgerGateway): Router {
       return;
     }
 
+    // Cryptographic GitHub Commit / PR Proof Verification Hook (Anti-Sybil)
+    let verificationTier: 'audited_production' | 'internal_unverified' | undefined;
+    const gitProofValidator = resolveGitProofValidator();
+    if (gitProofValidator && (proof.proofType === 'commit_sha' || proof.proofType === 'pr_url')) {
+      const gitCheck = await gitProofValidator(item, {
+        userId: claimantId,
+        githubUsername: parsed.claimantGithubUsername ?? (item.metadata?.author_github_login as string | undefined),
+        email: parsed.claimantEmail ?? (item.metadata?.author_email as string | undefined),
+      });
+      verificationTier = gitCheck.verificationTier;
+      if (!gitCheck.verified) {
+        res.json({
+          success: true,
+          workItemId: item.id,
+          tenantId: item.tenant_id,
+          projectId: item.project_id,
+          claimantUserId: claimantId,
+          systemPoolUserId: systemPoolId,
+          isEligibleForUpkeep: true,
+          isEligibleForBounty: false,
+          upkeepTokensMinted: upkeepTokensMinted,
+          bountyTokensMinted: 0,
+          proof,
+          verificationTier: 'internal_unverified',
+          reason: gitCheck.reason || 'GitHub proof-of-work verification failed; downgraded to internal_unverified.',
+        } satisfies MintEfficiencyResult);
+        return;
+      }
+    }
+
     let personalTokensMinted = 0;
     let updatedWallet;
     if (!alreadyPersonalMinted && bountyTokens > 0) {
@@ -307,6 +369,7 @@ export function createMintRouter(gateway: LedgerGateway): Router {
       upkeepTokensMinted: upkeepTokensMinted,
       bountyTokensMinted: personalTokensMinted,
       proof,
+      ...(verificationTier ? { verificationTier } : {}),
       walletState: updatedWallet,
     } satisfies MintEfficiencyResult);
   });
