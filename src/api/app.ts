@@ -3,11 +3,16 @@ import cors from 'cors';
 import { apiKeyAuth } from './middleware/auth';
 import { errorHandler } from './middleware/errorHandler';
 import { LedgerGateway } from '../db/ledgerGateway';
-import { createMintRouter } from './routes/mint';
+import {
+  createMintRouter,
+  type ClaimantIdentityResolverFn,
+  type GitProofValidatorFn,
+} from './routes/mint';
 import { createBountiesRouter } from './routes/bounties';
 import { createExchangeRouter } from './routes/exchange';
 import { createWalletsRouter } from './routes/wallets';
-import { createEscrowRouter } from './routes/escrow';
+import { createEscrowRouter, type TreasurySupplyLoader } from './routes/escrow';
+import type { ApproverKeyVerifier } from '../lib/audit/treasurySolvency';
 import { createHealthRouter } from './routes/health';
 import { createGatewayTokensRouter } from './routes/gateway/tokens';
 import { MintService } from '../lib/minting/mintService';
@@ -17,6 +22,10 @@ export interface CreateAppOptions {
   gateway?: LedgerGateway;
   mintService?: MintService;
   skipAuth?: boolean;
+  gitProofValidator?: GitProofValidatorFn;
+  claimantIdentityResolver?: ClaimantIdentityResolverFn;
+  treasurySupplyLoader?: TreasurySupplyLoader;
+  approverKeyVerifier?: ApproverKeyVerifier;
 }
 
 export function createApp(options?: CreateAppOptions): Express {
@@ -67,11 +76,23 @@ export function createApp(options?: CreateAppOptions): Express {
   }
 
   // Mounted API routes
-  app.use('/api/v1/mint', createMintRouter(gateway));
+  app.use(
+    '/api/v1/mint',
+    createMintRouter(gateway, {
+      gitProofValidator: options?.gitProofValidator,
+      claimantIdentityResolver: options?.claimantIdentityResolver,
+    })
+  );
   app.use('/api/v1/bounties', createBountiesRouter());
   app.use('/api/v1/exchange', createExchangeRouter(gateway));
   app.use('/api/v1/wallets', createWalletsRouter(gateway));
-  app.use('/api/v1/escrow', createEscrowRouter(gateway));
+  app.use(
+    '/api/v1/escrow',
+    createEscrowRouter(gateway, {
+      treasurySupplyLoader: options?.treasurySupplyLoader,
+      approverKeyVerifier: options?.approverKeyVerifier,
+    })
+  );
 
   // Global Error Handler
   app.use(errorHandler);
