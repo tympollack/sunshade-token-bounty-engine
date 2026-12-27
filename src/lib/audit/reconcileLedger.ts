@@ -481,7 +481,7 @@ export class SupabaseLedgerAuditAdapter implements LedgerAuditAdapter {
           this.pageSize
         );
       } else {
-        throw new Error(`Failed to read public.efficiency_mint_attestations: ${message}`);
+        throw new Error(`Failed to read public.efficiency_mint_attestations: ${message}`, { cause: err });
       }
     }
 
