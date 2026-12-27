@@ -9,6 +9,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
+    "lint": "eslint --max-warnings 58",
     "test:watch": "vitest",
     "audit:reconcile": "tsx scripts/audit/reconcile-token-ledger.ts"
   },
@@ -30,10 +31,13 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@digitalcanopy/eslint-config": "^0.2.0",
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/node": "^22.20.8",
     "@types/supertest": "^7.2.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
     "supertest": "^7.3.2",
     "tsx": "^4.23.16",
     "typescript": "^5.7.3",
