@@ -3,17 +3,19 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { DatabaseError, LedgerGateway } from '../../../db/ledgerGateway';
 import type { GatewayTokenMutationDirection, GatewayTokenMutationResult } from '../../../types';
+import {
+  getGatewayAppCredentialsRaw,
+  parseGatewayAppCredentials,
+  type GatewayAppCredential,
+} from '../../../config/gatewayCredentials';
+
+export { parseGatewayAppCredentials } from '../../../config/gatewayCredentials';
 
 const SIGNATURE_TOLERANCE_SECONDS = 60;
 const GATEWAY_TOKEN_CLASS = 'utility_token' as const;
 
-interface GatewayAppCredential {
-  apiKey: string;
-  hmacSecret: string;
-}
-
 const GatewayTokenMutationSchema = z.object({
-  user_id: z.string().uuid('user_id must be a valid UUID'),
+  user_id: z.string().guid('user_id must be a valid UUID'),
   amount_bigint: z
     .union([
       z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -26,7 +28,7 @@ const GatewayTokenMutationSchema = z.object({
   operation_type: z.string().trim().min(1).max(120),
   idempotency_key: z.string().trim().min(1).max(255),
   app_id: z.string().trim().min(1).max(120),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 });
 
 function safeSecretEqual(left: string, right: string): boolean {
@@ -35,56 +37,11 @@ function safeSecretEqual(left: string, right: string): boolean {
   return timingSafeEqual(leftHash, rightHash);
 }
 
-function normalizeCredential(value: any): GatewayAppCredential | null {
-  if (!value || typeof value !== 'object') return null;
-
-  const apiKey = String(value.apiKey || value.api_key || value.key || value.token || '').trim();
-  const hmacSecret = String(
-    value.hmacSecret || value.hmac_secret || value.signingSecret || value.signing_secret || value.secret || ''
-  ).trim();
-
-  if (!apiKey || !hmacSecret || apiKey === hmacSecret) return null;
-  return { apiKey, hmacSecret };
-}
-
-export function parseGatewayAppCredentials(rawConfig: string | undefined): Map<string, GatewayAppCredential> {
-  const credentials = new Map<string, GatewayAppCredential>();
-  const raw = rawConfig?.trim();
-  if (!raw) return credentials;
-
-  if (raw.startsWith('{')) {
-    const parsed = JSON.parse(raw) as Record<string, any>;
-    for (const [appId, value] of Object.entries(parsed)) {
-      const credential = normalizeCredential(value);
-      if (appId.trim() && credential) {
-        credentials.set(appId.trim(), credential);
-      }
-    }
-    return credentials;
-  }
-
-  for (const entry of raw.split(',')) {
-    const cleanEntry = entry.trim();
-    if (!cleanEntry) continue;
-    const separatorIndex = cleanEntry.indexOf('=');
-    if (separatorIndex <= 0) continue;
-
-    const appId = cleanEntry.slice(0, separatorIndex).trim();
-    const credentialValue = cleanEntry.slice(separatorIndex + 1).trim();
-    const [apiKey, hmacSecret] = credentialValue.split('|').map((part) => part.trim());
-    if (appId && apiKey && hmacSecret && apiKey !== hmacSecret) {
-      credentials.set(appId, { apiKey, hmacSecret });
-    }
-  }
-
-  return credentials;
-}
-
 let credentialCacheKey: string | undefined;
 let credentialCache: Map<string, GatewayAppCredential> | undefined;
 
 function getConfiguredCredentials(): Map<string, GatewayAppCredential> {
-  const rawConfig = process.env.GATEWAY_APP_CREDENTIALS || process.env.GATEWAY_APP_KEYS;
+  const rawConfig = getGatewayAppCredentialsRaw();
   if (!credentialCache || credentialCacheKey !== rawConfig) {
     credentialCache = parseGatewayAppCredentials(rawConfig);
     credentialCacheKey = rawConfig;

@@ -331,6 +331,42 @@ describe('Minting Service Invariant Suite', () => {
     expect(repo.ledgerRows).toHaveLength(2);
   });
 
+  it('1a. zod 4 compatibility preserves legacy hexadecimal UUID-shaped identifiers', async () => {
+    const legacyUserId = '00000000-0000-0000-0000-000000000001';
+    const legacyTenantId = '00000000-0000-0000-0000-000000000002';
+    const legacyProjectId = '00000000-0000-0000-0000-000000000003';
+
+    const mintAttest = await request(app)
+      .post('/api/v1/mint/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('Idempotency-Key', 'idem-legacy-guid-001')
+      .send({
+        work_item_id: 'task-legacy-guid-001',
+        tenant_id: legacyTenantId,
+        project_id: legacyProjectId,
+        recipient_user_id: legacyUserId,
+        ledger_mode: 'audited_production',
+        proof_ref: { commit_sha: 'abcdef1234567890' },
+      });
+    expect(mintAttest.status).toBe(200);
+
+    const bountyAttest = await request(app)
+      .post('/api/v1/bounties/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .send({
+        userId: legacyUserId,
+        tenantId: legacyTenantId,
+        projectId: legacyProjectId,
+        originApp: 'cozy',
+        bountySlug: 'legacy-guid-bounty',
+        idempotencyKey: 'cozy-bounty-001',
+        proofRef: 'legacy-proof',
+        amountSht: 100,
+      });
+    expect(bountyAttest.status).toBe(200);
+    expect(bountyAttest.body.user_id).toBe(legacyUserId);
+  });
+
   it('2. personal_organizer ledger_mode returns 0 tokens and triggers zero ledger mutations', async () => {
     const res = await request(app)
       .post('/api/v1/mint/attest')
@@ -484,7 +520,7 @@ describe('Minting Service Invariant Suite', () => {
     expect(active.multiplier).toBe(3.5);
   });
 
-  it('7. Auth, browser-origin, idempotency header, health contract, admin fail-closed, and reconcile gates behave strictly', async () => {
+  it('7a. Auth, browser-origin, and idempotency-header gates behave strictly', async () => {
     const bodyObj = {
       work_item_id: 'task-auth-001',
       ledger_mode: 'audited_production',
@@ -547,7 +583,9 @@ describe('Minting Service Invariant Suite', () => {
       .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
       .send(bodyObj);
     expect(missingIdem.status).toBe(400);
+  });
 
+  it('7b. Health contract strips diagnostics publicly and reveals them only with the internal token', async () => {
     // Unauthenticated health response strips policy & outbox
     const publicHealth = await request(app).get('/api/v1/mint/health');
     expect(publicHealth.status).toBe(200);
@@ -567,7 +605,9 @@ describe('Minting Service Invariant Suite', () => {
     expect(internalHealth.headers['cache-control']).toBe('no-store');
     expect(internalHealth.body.policy).toBeDefined();
     expect(internalHealth.body.outbox).toEqual({ available: true, pending: 0, failed: 0 });
+  });
 
+  it('7c. Admin reconciliation fails closed, requires the admin key, drains outbox, and verifies supply totals', async () => {
     // Reconcile fails closed (503) when ADMIN_OVERRIDE_KEY is unset (no built-in fallback)
     delete process.env.ADMIN_OVERRIDE_KEY;
     const unsetAdmin = await request(app)

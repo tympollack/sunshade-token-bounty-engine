@@ -3,3 +3,7 @@
 # Verified false positives: synthetic test fixtures for two-person treasury approver verification
 70af1ec6bf3da59581e80627562292e4dbed4f2a:tests/audit/treasury-solvency.test.ts:generic-api-key:12
 70af1ec6bf3da59581e80627562292e4dbed4f2a:tests/audit/treasury-solvency.test.ts:generic-api-key:144
+
+# Verified false positives: synthetic zod compatibility idempotency fixtures superseded at HEAD
+0e3ee7f8f81704534c50dd1e4fc67396bb6363c5:tests/minting/mintService.test.ts:generic-api-key:362
+0e3ee7f8f81704534c50dd1e4fc67396bb6363c5:tests/gateway-tokens.test.ts:generic-api-key:119

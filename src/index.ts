@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import { createApp } from './api/app';
+import { assertProductionRuntimeConfig } from './config/runtime';
 
 dotenv.config();
 
@@ -19,7 +20,8 @@ export * from './core/exchangeService';
 export * from './db/supabaseClient';
 export * from './db/ledgerGateway';
 
-// Export API App Factory & Client SDK
+// Export Runtime Config & API App Factory & Client SDK
+export * from './config/runtime';
 export * from './api/app';
 export * from './client/bountyEngineClient';
 
@@ -54,6 +56,7 @@ export {
 // Server bootstrap when run directly
 if (require.main === module) {
   const port = process.env.PORT || 4000;
+  assertProductionRuntimeConfig();
   const app = createApp();
 
   app.listen(port, () => {
