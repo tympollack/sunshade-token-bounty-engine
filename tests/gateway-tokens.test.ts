@@ -116,7 +116,7 @@ describe('Cross-App Token Gateway Routes', () => {
 
   it('preserves legacy hexadecimal UUID-shaped user IDs after the zod 4 upgrade', async () => {
     const legacyUserId = '00000000-0000-0000-0000-000000000001';
-    const rawBody = payload({ user_id: legacyUserId, idempotency_key: 'legacy-guid-001' });
+    const rawBody = payload({ user_id: legacyUserId, idempotency_key: 'game-event-001' });
     const res = await request(app)
       .post('/api/v1/gateway/tokens/debit')
       .set('Content-Type', 'application/json')
@@ -130,7 +130,7 @@ describe('Cross-App Token Gateway Routes', () => {
       'utility_token',
       -5000,
       'game_event_debit',
-      'legacy-guid-001',
+      'game-event-001',
       expect.any(Object)
     );
   });
