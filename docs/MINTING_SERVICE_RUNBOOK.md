@@ -42,7 +42,7 @@ curl -i -H "x-health-token: $INTERNAL_HEALTH_TOKEN" http://localhost:4000/api/v1
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | — | Server-side service-role key (never expose to browsers). |
 | `MINT_SERVICE_SECRET` | Yes | — | Shared bearer / HMAC-SHA256 secret for `/api/v1/mint/attest`, `/api/v1/mint/reconcile`, and `/api/v1/bounties/attest`. |
 | `ENGINE_API_KEY` | Yes (prod) | — | Bearer/API key for the legacy authenticated engine routes. |
-| `GATEWAY_APP_CREDENTIALS` | Yes (prod) | — | JSON map of cross-app gateway bearer tokens and distinct HMAC signing secrets. |
+| `GATEWAY_APP_CREDENTIALS` | Yes (prod) | — | JSON map of cross-app gateway bearer tokens and distinct HMAC signing secrets. Legacy `GATEWAY_APP_KEYS` is accepted as a fallback alias. |
 | `BOUNTY_ENGINE_URL` | Callers | `https://bounty-stag.sunshade.icu` | Staging/production base URL for upstream callers. |
 | `INTERNAL_HEALTH_TOKEN` | Optional | — | Enables `policy` and `outbox` diagnostics on `GET /api/v1/mint/health` via `x-health-token`. |
 | `ADMIN_OVERRIDE_KEY` | Yes (prod) | — | Required (`x-admin-key`) on `POST /api/v1/mint/reconcile`. |

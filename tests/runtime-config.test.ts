@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assertProductionRuntimeConfig,
   missingProductionEnvVars,
+  PRODUCTION_GATEWAY_CREDENTIAL_REQUIREMENT,
   PRODUCTION_REQUIRED_ENV_VARS,
 } from '../src/config/runtime';
 
@@ -26,7 +27,10 @@ describe('production runtime configuration', () => {
 
   it('fails closed when production secrets are missing', () => {
     const missing = missingProductionEnvVars({ NODE_ENV: 'production' });
-    expect(missing).toEqual([...PRODUCTION_REQUIRED_ENV_VARS]);
+    expect(missing).toEqual([
+      ...PRODUCTION_REQUIRED_ENV_VARS,
+      PRODUCTION_GATEWAY_CREDENTIAL_REQUIREMENT,
+    ]);
     expect(() => assertProductionRuntimeConfig({ NODE_ENV: 'production' })).toThrow(
       'Missing required production environment variables'
     );
@@ -35,6 +39,34 @@ describe('production runtime configuration', () => {
   it('accepts a complete production configuration', () => {
     expect(missingProductionEnvVars(productionEnv())).toEqual([]);
     expect(() => assertProductionRuntimeConfig(productionEnv())).not.toThrow();
+  });
+
+  it('accepts the legacy GATEWAY_APP_KEYS alias when the canonical variable is absent', () => {
+    const env = productionEnv({
+      GATEWAY_APP_CREDENTIALS: undefined,
+      GATEWAY_APP_KEYS: 'makerverse=app-key|hmac-secret',
+    });
+    expect(missingProductionEnvVars(env)).toEqual([]);
+    expect(() => assertProductionRuntimeConfig(env)).not.toThrow();
+  });
+
+  it('rejects malformed or empty gateway credential configuration in production', () => {
+    expect(() =>
+      assertProductionRuntimeConfig(productionEnv({ GATEWAY_APP_CREDENTIALS: '{' }))
+    ).toThrow('Gateway application credential configuration is invalid');
+    expect(() =>
+      assertProductionRuntimeConfig(productionEnv({ GATEWAY_APP_CREDENTIALS: '{}' }))
+    ).toThrow('must define at least one application credential');
+  });
+
+  it('preserves canonical gateway credential precedence over the legacy alias', () => {
+    const env = productionEnv({
+      GATEWAY_APP_CREDENTIALS: '{}',
+      GATEWAY_APP_KEYS: 'makerverse=app-key|hmac-secret',
+    });
+    expect(() => assertProductionRuntimeConfig(env)).toThrow(
+      'must define at least one application credential'
+    );
   });
 
   it('rejects malformed or insecure Supabase URLs in production', () => {

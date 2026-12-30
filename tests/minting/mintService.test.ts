@@ -331,6 +331,42 @@ describe('Minting Service Invariant Suite', () => {
     expect(repo.ledgerRows).toHaveLength(2);
   });
 
+  it('1a. zod 4 compatibility preserves legacy hexadecimal UUID-shaped identifiers', async () => {
+    const legacyUserId = '00000000-0000-0000-0000-000000000001';
+    const legacyTenantId = '00000000-0000-0000-0000-000000000002';
+    const legacyProjectId = '00000000-0000-0000-0000-000000000003';
+
+    const mintAttest = await request(app)
+      .post('/api/v1/mint/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('Idempotency-Key', 'idem-legacy-guid-001')
+      .send({
+        work_item_id: 'task-legacy-guid-001',
+        tenant_id: legacyTenantId,
+        project_id: legacyProjectId,
+        recipient_user_id: legacyUserId,
+        ledger_mode: 'audited_production',
+        proof_ref: { commit_sha: 'abcdef1234567890' },
+      });
+    expect(mintAttest.status).toBe(200);
+
+    const bountyAttest = await request(app)
+      .post('/api/v1/bounties/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .send({
+        userId: legacyUserId,
+        tenantId: legacyTenantId,
+        projectId: legacyProjectId,
+        originApp: 'cozy',
+        bountySlug: 'legacy-guid-bounty',
+        idempotencyKey: 'legacy-guid-bounty-001',
+        proofRef: 'legacy-proof',
+        amountSht: 100,
+      });
+    expect(bountyAttest.status).toBe(200);
+    expect(bountyAttest.body.user_id).toBe(legacyUserId);
+  });
+
   it('2. personal_organizer ledger_mode returns 0 tokens and triggers zero ledger mutations', async () => {
     const res = await request(app)
       .post('/api/v1/mint/attest')

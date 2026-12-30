@@ -27,14 +27,14 @@ export type MintPolicyConfig = z.infer<typeof MintPolicyConfigSchema>;
 
 export const MintAttestRequestSchema = z.object({
   work_item_id: z.string().trim().min(1, 'work_item_id is required').max(255),
-  tenant_id: z.string().uuid().optional().nullable(),
-  project_id: z.string().uuid().optional().nullable(),
+  tenant_id: z.string().guid().optional().nullable(),
+  project_id: z.string().guid().optional().nullable(),
   ledger_mode: MintLedgerModeSchema.default('standard_workspace'),
   story_points: z.number().nonnegative().optional().nullable(),
   complexity: z.number().nonnegative().optional().nullable(),
   item_type: z.string().trim().min(1).max(64).default('task'),
   assignee: z.string().trim().max(255).optional().nullable(),
-  recipient_user_id: z.string().uuid().optional().nullable(),
+  recipient_user_id: z.string().guid().optional().nullable(),
   artifact_ref_id: z.string().trim().min(1).max(255).optional().nullable(),
   ai_cost_usd: z.number().nonnegative().default(0),
   proof_ref: z.record(z.string(), z.unknown()).default({}),
@@ -54,7 +54,7 @@ const ProofRefValueSchema = z.union([
 ]);
 
 export const BountyAttestRequestSchema = z.object({
-  userId: z.string().uuid('userId must be a valid UUID'),
+  userId: z.string().guid('userId must be a valid UUID'),
   originApp: z.string().trim().min(1, 'originApp is required').max(120),
   bountySlug: z.string().trim().min(1, 'bountySlug is required').max(160),
   idempotencyKey: z.string().trim().min(1).max(255).optional(),
@@ -62,8 +62,8 @@ export const BountyAttestRequestSchema = z.object({
   amountSht: z.number().int().positive().max(8400000).optional(),
   bountyHours: z.number().positive().max(40).optional(),
   workItemId: z.string().trim().min(1).max(255).optional(),
-  tenantId: z.string().uuid().optional().nullable(),
-  projectId: z.string().uuid().optional().nullable(),
+  tenantId: z.string().guid().optional().nullable(),
+  projectId: z.string().guid().optional().nullable(),
   artifactRefId: z.string().trim().min(1).max(255).optional().nullable(),
   aiCostUsd: z.number().nonnegative().default(0),
   ledgerMode: MintLedgerModeSchema.default('standard_workspace'),

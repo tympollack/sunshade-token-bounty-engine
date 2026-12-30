@@ -114,6 +114,27 @@ describe('Cross-App Token Gateway Routes', () => {
     );
   });
 
+  it('preserves legacy hexadecimal UUID-shaped user IDs after the zod 4 upgrade', async () => {
+    const legacyUserId = '00000000-0000-0000-0000-000000000001';
+    const rawBody = payload({ user_id: legacyUserId, idempotency_key: 'legacy-guid-001' });
+    const res = await request(app)
+      .post('/api/v1/gateway/tokens/debit')
+      .set('Content-Type', 'application/json')
+      .set(signedHeaders(rawBody))
+      .send(rawBody);
+
+    expect(res.status).toBe(200);
+    expect(res.body.user_id).toBe(legacyUserId);
+    expect(mutateUserTokens).toHaveBeenCalledWith(
+      legacyUserId,
+      'utility_token',
+      -5000,
+      'game_event_debit',
+      'legacy-guid-001',
+      expect.any(Object)
+    );
+  });
+
   it('credits utility tokens through mutate_user_tokens with a positive delta', async () => {
     const rawBody = payload({ operation_type: 'game_reward_credit', idempotency_key: 'game-reward-001' });
     const res = await request(app)

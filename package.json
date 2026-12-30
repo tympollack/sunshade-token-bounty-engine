@@ -9,7 +9,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "test": "vitest run",
-    "lint": "eslint --max-warnings 58",
+    "lint": "eslint . --max-warnings 56",
     "test:watch": "vitest",
     "audit:reconcile": "tsx scripts/audit/reconcile-token-ledger.ts"
   },
