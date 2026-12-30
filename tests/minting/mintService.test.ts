@@ -359,7 +359,7 @@ describe('Minting Service Invariant Suite', () => {
         projectId: legacyProjectId,
         originApp: 'cozy',
         bountySlug: 'legacy-guid-bounty',
-        idempotencyKey: 'legacy-guid-bounty-001',
+        idempotencyKey: 'cozy-bounty-001',
         proofRef: 'legacy-proof',
         amountSht: 100,
       });
