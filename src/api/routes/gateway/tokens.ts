@@ -26,7 +26,7 @@ const GatewayTokenMutationSchema = z.object({
   operation_type: z.string().trim().min(1).max(120),
   idempotency_key: z.string().trim().min(1).max(255),
   app_id: z.string().trim().min(1).max(120),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 });
 
 function safeSecretEqual(left: string, right: string): boolean {

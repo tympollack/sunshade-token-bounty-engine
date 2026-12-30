@@ -6,8 +6,9 @@ services:
     dockerContext: .
     plan: starter
     region: oregon
-    branch: staging
     healthCheckPath: /api/v1/mint/health
+    domains:
+      - bounty-stag.sunshade.icu
     autoDeploy: true
     envVars:
       - key: NODE_ENV

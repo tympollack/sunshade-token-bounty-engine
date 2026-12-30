@@ -37,7 +37,7 @@ export const MintAttestRequestSchema = z.object({
   recipient_user_id: z.string().uuid().optional().nullable(),
   artifact_ref_id: z.string().trim().min(1).max(255).optional().nullable(),
   ai_cost_usd: z.number().nonnegative().default(0),
-  proof_ref: z.record(z.unknown()).default({}),
+  proof_ref: z.record(z.string(), z.unknown()).default({}),
   process_efficiency_factor: z.number().min(0.25).max(1.0).optional(),
   rollup_hours: z.number().nonnegative().max(40).default(0),
   created_at: z.string().optional().nullable(),
@@ -48,7 +48,7 @@ export type MintAttestRequest = z.infer<typeof MintAttestRequestSchema>;
 
 const ProofRefValueSchema = z.union([
   z.string().trim().min(1, 'proofRef cannot be empty'),
-  z.record(z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
+  z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
     message: 'proofRef object cannot be empty',
   }),
 ]);
@@ -75,5 +75,5 @@ export const MintReconcileRequestSchema = z
     limit: z.number().int().min(1).max(100).default(50),
     dryRun: z.boolean().default(false),
   })
-  .default({});
+  .default({ limit: 50, dryRun: false });
 export type MintReconcileRequest = z.infer<typeof MintReconcileRequestSchema>;

@@ -1,6 +1,6 @@
 # `$SHT` Minting & Attestation Service Runbook
 
-This service is currently **co-hosted** inside `@sunshade/token-bounty-engine` under the isolated boundary `src/lib/minting/` so no new repository is required today while keeping standalone Render extraction turnkey.
+This repository is the standalone home of the `$SHT` Minting & Attestation Service. The minting boundary remains isolated under `src/lib/minting/` so it can still be embedded in another host during emergency bootstrap, but the canonical deployment is the Express service in this repository.
 
 ---
 
@@ -41,10 +41,14 @@ curl -i -H "x-health-token: $INTERNAL_HEALTH_TOKEN" http://localhost:4000/api/v1
 | `SUPABASE_URL` | Yes | — | Supabase project URL (`-stag` for staging). |
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | — | Server-side service-role key (never expose to browsers). |
 | `MINT_SERVICE_SECRET` | Yes | — | Shared bearer / HMAC-SHA256 secret for `/api/v1/mint/attest`, `/api/v1/mint/reconcile`, and `/api/v1/bounties/attest`. |
+| `ENGINE_API_KEY` | Yes (prod) | — | Bearer/API key for the legacy authenticated engine routes. |
+| `GATEWAY_APP_CREDENTIALS` | Yes (prod) | — | JSON map of cross-app gateway bearer tokens and distinct HMAC signing secrets. |
 | `BOUNTY_ENGINE_URL` | Callers | `https://bounty-stag.sunshade.icu` | Staging/production base URL for upstream callers. |
 | `INTERNAL_HEALTH_TOKEN` | Optional | — | Enables `policy` and `outbox` diagnostics on `GET /api/v1/mint/health` via `x-health-token`. |
 | `ADMIN_OVERRIDE_KEY` | Yes (prod) | — | Required (`x-admin-key`) on `POST /api/v1/mint/reconcile`. |
 | `ENABLE_DIRECT_EXECUTION_MINT` | No | `false` | Second safety lock (in addition to `public.mint_policy_config.enable_direct_execution_mint`). Keep `false` during Attributed Pool Capture. |
+
+In production, the server bootstrap fails closed before listening when required secrets are missing or `SUPABASE_URL` is not a valid HTTPS URL. This prevents Render from reporting a healthy service that cannot reach the ledger or authenticate mutations.
 
 All authenticated minting routes reject browser-originated requests (`Origin`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`, `Sec-Fetch-Dest`) with `403`, compressed bodies with `415`, and missing/invalid bearer or HMAC credentials with `401`. Never log or return secrets in error payloads or unauthenticated health responses.
 
@@ -84,13 +88,13 @@ Before flipping `M_neglect` live:
 
 ---
 
-## 6. Standalone Render Extraction Checklist (Phase 2 / Phase 3)
+## 6. Render Staging Activation Checklist
 
-Once Phase 2 PayPal webhooks and Phase 3 reconciliation daemons warrant a dedicated service:
+The canonical infrastructure blueprint is `render.yaml` at the repository root. It builds `docker/minting-service.Dockerfile`, attaches `bounty-stag.sunshade.icu`, and keeps every secret as `sync: false` so no credential enters git.
 
-1. Create a new repository containing `package.json`, `tsconfig.json`, `src/lib/minting/`, `src/db/supabaseClient.ts`, `tests/minting/mintService.test.ts`, `docker/minting-service.Dockerfile`, and `docker/render.minting-service.yaml` (rename to `render.yaml`).
-2. Add a minimal Express entrypoint mounting `createMintingServiceRouter(new MintService())` at `/api/v1` with raw-body capture and compressed-body rejection (`415`).
-3. Verify zero `@sunshade/*` or host-specific imports remain inside `src/lib/minting/`.
-4. Provision staging & production services on Render using `render.yaml`, setting all `sync: false` secrets (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `MINT_SERVICE_SECRET`, `INTERNAL_HEALTH_TOKEN`, `ADMIN_OVERRIDE_KEY`).
-5. Update `BOUNTY_ENGINE_URL` in upstream callers (`sunshade-hub`, `sunshade-tracker`, game services) to point at the new Render hostname and confirm `/api/v1/mint/health` returns HTTP `200`.
-6. Remove or proxy the legacy co-hosted routes only after traffic drains cleanly.
+1. Merge the deployment-hardening change to `staging`.
+2. In Render, choose **New > Blueprint**, select this repository, link the `staging` branch, and validate the plan. If using the Render CLI locally, `render blueprints validate render.yaml` is the preflight check.
+3. Approve the plan and provide the prompted secret values: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `MINT_SERVICE_SECRET`, `INTERNAL_HEALTH_TOKEN`, `ADMIN_OVERRIDE_KEY`, `ENGINE_API_KEY`, and `GATEWAY_APP_CREDENTIALS`. Never commit these values.
+4. Finish the Render custom-domain flow for `bounty-stag.sunshade.icu` and create or verify the required DNS record in the SunShade DNS provider.
+5. Confirm the public healthcheck returns HTTP `200` with `Cache-Control: no-store`, then confirm internal diagnostics with `x-health-token` and run an authenticated `POST /api/v1/mint/reconcile` dry run.
+6. Only after those checks pass, update `BOUNTY_ENGINE_URL` and server-only service-token configuration in upstream callers (`sunshade-tracker`, `sunshade-hub`, and game services), then retry failed mint outbox rows through the existing retry path.

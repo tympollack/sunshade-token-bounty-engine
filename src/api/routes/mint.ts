@@ -93,7 +93,7 @@ const MintEfficiencySchema = z.object({
     title: z.string().optional(),
     status: z.string(),
     project_ledger_mode: z.enum(['standard_workspace', 'audited_production', 'personal_organizer']).optional(),
-    metadata: z.record(z.any()).optional(),
+    metadata: z.record(z.string(), z.any()).optional(),
     assignee_id: z.string().optional(),
     created_at: z.string().optional(),
     updated_at: z.string().optional(),
