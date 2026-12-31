@@ -552,6 +552,23 @@ describe('Minting Service Invariant Suite', () => {
       .send(bodyObj);
     expect(browserReq.status).toBe(403);
 
+    const browserMetadataReq = await request(app)
+      .post('/api/v1/mint/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('Sec-Fetch-Site', 'same-origin')
+      .set('Sec-Fetch-Dest', 'empty')
+      .set('Idempotency-Key', 'idem-auth-browser-metadata')
+      .send(bodyObj);
+    expect(browserMetadataReq.status).toBe(403);
+
+    const nodeFetchReq = await request(app)
+      .post('/api/v1/mint/attest')
+      .set('Authorization', `Bearer ${TEST_MINT_SECRET}`)
+      .set('Sec-Fetch-Mode', 'cors')
+      .set('Idempotency-Key', 'idem-auth-node-fetch')
+      .send({ ...bodyObj, work_item_id: 'task-auth-node-fetch' });
+    expect(nodeFetchReq.status).toBe(200);
+
     // Valid HMAC with fresh timestamp -> 200
     const ts = Math.floor(Date.now() / 1000);
     const sig = signBody(rawBody, TEST_MINT_SECRET, ts);
