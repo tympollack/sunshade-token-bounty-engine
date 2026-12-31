@@ -23,7 +23,6 @@ function getRawBodyBuffer(req: Request): Buffer {
 function isBrowserOriginatedRequest(req: Request): boolean {
   return Boolean(
     req.headers.origin ||
-      req.headers['sec-fetch-mode'] ||
       req.headers['sec-fetch-site'] ||
       req.headers['sec-fetch-dest']
   );
