@@ -3,19 +3,20 @@ name = "mint-outbox-scheduler"
 main = "src/index.ts"
 compatibility_date = "2025-12-01"
 
+# Staging: drains the staging tracker's outbox against the staging engine.
 # Drain cadence: every 20 minutes. Mint latency for completed work items is
 # therefore bounded by ~20 minutes plus drain time, which the pipeline's
 # pending/failed ledger states are designed to tolerate.
-[triggers]
-crons = ["*/20 * * * *"]
-
-# Staging: drains the staging tracker's outbox against the staging engine.
 [env.staging]
 name = "mint-outbox-scheduler-staging"
 vars = { TRACKER_BASE_URL = "https://track-stag.sunshade.icu" }
+triggers = { crons = ["*/20 * * * *"] }
 
-# Production: drains the production tracker's outbox. Currently a no-op until
-# TBE-01 wires the production engine, but harmless and future-proof.
+# Production: drains the production tracker's outbox. Deliberately deployed
+# WITHOUT a cron trigger until TBE-01 wires the production engine: production
+# completion never enqueues rows while BOUNTY_ENGINE_URL is unconfigured there,
+# so ticking would only produce noise in cron observability. Re-enable by
+# adding triggers = { crons = ["*/20 * * * *"] } to this environment.
 [env.production]
 name = "mint-outbox-scheduler-production"
 vars = { TRACKER_BASE_URL = "https://track.sunshade.icu" }
