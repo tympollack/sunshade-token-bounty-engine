@@ -16,7 +16,8 @@ export async function runDrain(
   env: Env,
   fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: boolean; status: number; body: string }> {
-  const baseUrl = env.TRACKER_BASE_URL?.replace(/\/+$/, '');
+  let baseUrl = env.TRACKER_BASE_URL ?? '';
+  while (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
   if (!baseUrl) {
     throw new Error('TRACKER_BASE_URL is not configured');
   }
