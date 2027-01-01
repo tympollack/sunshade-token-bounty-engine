@@ -87,7 +87,7 @@ export class BountyEngineClient {
   /**
    * Health check
    */
-  async getHealth(): Promise<{ status: string; service: string; version: string }> {
+  async getHealth(): Promise<{ status: string; appId: string; version: string; uptime: number }> {
     return this.request('/api/v1/health');
   }
 

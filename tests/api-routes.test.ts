@@ -52,18 +52,41 @@ describe('Bounty Engine API Routes Integration Tests', () => {
   });
 
   describe('Health & Authentication', () => {
-    it('GET /api/v1/health is public and returns 200', async () => {
+    it('GET /api/v1/health is public and returns canonical telemetry', async () => {
       const res = await request(app).get('/api/v1/health');
       expect(res.status).toBe(200);
-      expect(res.body.status).toBe('ok');
-      expect(res.body.service).toBe('sunshade-token-bounty-engine');
+      expect(res.body.status).toBe('healthy');
+      expect(res.body.appId).toBe('sunshade-token-bounty-engine');
+      expect(res.body.version).toBeDefined();
+      expect(res.body.metrics).toBeUndefined();
     });
 
     it('GET /api/health unversioned alias is public and returns 200', async () => {
       const res = await request(app).get('/api/health');
       expect(res.status).toBe(200);
-      expect(res.body.status).toBe('ok');
-      expect(res.body.service).toBe('sunshade-token-bounty-engine');
+      expect(res.body.status).toBe('healthy');
+      expect(res.body.appId).toBe('sunshade-token-bounty-engine');
+    });
+
+    it('GET /api/v1/mint/health stays responsive when diagnostics fail', async () => {
+      process.env.INTERNAL_HEALTH_TOKEN = 'test-health-token-for-diagnostics-failure';
+      const failingMintService = {
+        getHealthDiagnostics: vi.fn().mockRejectedValue(new Error('db gone')),
+      };
+      const failApp = createApp({
+        gateway: mockGateway,
+        mintService: failingMintService as never,
+      });
+      try {
+        const res = await request(failApp)
+          .get('/api/v1/mint/health')
+          .set('x-health-token', 'test-health-token-for-diagnostics-failure');
+        expect(res.status).toBe(200);
+        expect(res.body.diagnosticsError).toContain('db gone');
+        expect(res.body.policy).toBeUndefined();
+      } finally {
+        delete process.env.INTERNAL_HEALTH_TOKEN;
+      }
     });
 
     it('rejects protected routes without valid API key with 401', async () => {
