@@ -63,6 +63,9 @@ export function createApp(options?: CreateAppOptions): Express {
 
   // Health route is mounted first (public, no auth)
   app.use('/api/v1', createHealthRouter());
+  // Unversioned alias so the natural /api/health URL answers instead of
+  // falling through to the API-key guard.
+  app.use('/api', createHealthRouter());
 
   // Cross-app token gateway uses application-specific bearer keys and HMAC validation.
   app.use('/api/v1/gateway/tokens', createGatewayTokensRouter(gateway));

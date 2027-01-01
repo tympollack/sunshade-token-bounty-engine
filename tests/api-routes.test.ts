@@ -59,6 +59,13 @@ describe('Bounty Engine API Routes Integration Tests', () => {
       expect(res.body.service).toBe('sunshade-token-bounty-engine');
     });
 
+    it('GET /api/health unversioned alias is public and returns 200', async () => {
+      const res = await request(app).get('/api/health');
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('ok');
+      expect(res.body.service).toBe('sunshade-token-bounty-engine');
+    });
+
     it('rejects protected routes without valid API key with 401', async () => {
       const res = await request(app).get('/api/v1/bounties/quote?bounty_hours=1.0');
       expect(res.status).toBe(401);
