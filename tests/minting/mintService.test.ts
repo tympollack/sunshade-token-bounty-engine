@@ -608,7 +608,7 @@ describe('Minting Service Invariant Suite', () => {
     expect(publicHealth.status).toBe(200);
     expect(publicHealth.headers['cache-control']).toBe('no-store');
     expect(publicHealth.body).toMatchObject({
-      status: 'ok',
+      status: 'healthy',
       appId: 'sunshade-token-bounty-engine',
     });
     expect(publicHealth.body.policy).toBeUndefined();

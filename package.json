@@ -23,6 +23,7 @@
   "author": "SunShade Systems",
   "license": "ISC",
   "dependencies": {
+    "@digitalcanopy/health": "^0.2.1",
     "@supabase/supabase-js": "^2.121.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

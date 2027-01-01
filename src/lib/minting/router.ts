@@ -12,6 +12,7 @@ import {
   mintServiceAuth,
   requireMintAdminAuth,
 } from './serviceAuth';
+import { buildEngineHealthPayload, healthHttpStatus } from '../health/engineHealth';
 
 export interface MintingRouterOptions {
   rateLimitWindowMs?: number;
@@ -54,27 +55,32 @@ export function createMintingServiceRouter(
     },
   });
 
-  // Conforms to hub-admin-gateway healthcheck contract (Cache-Control: no-store)
+  // Canonical @digitalcanopy/health payload; mint policy & outbox diagnostics
+  // remain gated behind the internal health token.
   router.get('/mint/health', mintRateLimiter, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const basePayload = {
-        status: 'ok' as const,
-        appId: 'sunshade-token-bounty-engine',
-        uptime: Math.floor(process.uptime()),
-      };
-
-      if (!hasValidInternalHealthToken(req)) {
-        res.status(200).json(basePayload);
-        return;
-      }
-
-      const diagnostics = await mintService.getHealthDiagnostics();
-      res.status(200).json({
-        ...basePayload,
-        policy: diagnostics.policy,
-        outbox: diagnostics.outbox,
+      const payload = await buildEngineHealthPayload({
+        isAuthorized: hasValidInternalHealthToken(req),
+        host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
+        getAuthorizedExtraFields: async () => {
+          try {
+            const diagnostics = await mintService.getHealthDiagnostics();
+            return {
+              policy: diagnostics.policy,
+              outbox: diagnostics.outbox,
+            };
+          } catch (err) {
+            // A health endpoint must keep answering during outages: surface
+            // the diagnostics failure in-band instead of throwing through
+            // the payload builder into a bare 500.
+            return {
+              diagnosticsError: err instanceof Error ? err.message : 'Diagnostics unavailable',
+            };
+          }
+        },
       });
+      res.status(healthHttpStatus(payload)).json(payload);
     } catch (err) {
       next(err);
     }
