@@ -14,16 +14,13 @@ vars = { TRACKER_BASE_URL = "https://track-stag.sunshade.icu" }
 [env.staging.triggers]
 crons = ["*/20 * * * *"]
 
-# Production: drains the production tracker's outbox. The cron trigger is
-# explicitly cleared until TBE-01 wires the production engine: production
-# completion never enqueues rows while BOUNTY_ENGINE_URL is unconfigured there,
-# so ticking would only produce noise in cron observability. Wrangler treats an
-# omitted crons key as "no update" (any previously registered schedule
-# survives), so the empty array is load-bearing. Re-enable by setting
-# crons = ["*/20 * * * *"] in this environment's triggers section.
+# Production: drains the production tracker's outbox. Re-enabled under TBE-01
+# alongside the production engine rollout. Wrangler treats an omitted crons key
+# as "no update" (any previously registered schedule survives), so pausing in
+# future requires an explicit empty array here, not deletion of the section.
 [env.production]
 name = "mint-outbox-scheduler-production"
 vars = { TRACKER_BASE_URL = "https://track.sunshade.icu" }
 
 [env.production.triggers]
-crons = []
+crons = ["*/20 * * * *"]
