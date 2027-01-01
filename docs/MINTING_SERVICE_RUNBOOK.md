@@ -88,6 +88,16 @@ Before flipping `M_neglect` live:
 
 ---
 
+## 5b. Render Production Activation Checklist (TBE-01)
+
+The production service `sunshade-minting-service` (`bounty.sunshade.icu`) is defined alongside staging in `render.yaml`. Unlike initial Blueprint creation, **dashboard blueprint syncs do not prompt for `sync: false` secrets** — after the sync creates the production service, set every required secret manually on the new service in the Render dashboard before expecting a healthy deploy:
+
+`SUPABASE_URL` (production project), `SUPABASE_SERVICE_ROLE_KEY` (production service-role key), `MINT_SERVICE_SECRET`, `ENGINE_API_KEY`, `INTERNAL_HEALTH_TOKEN`, `ADMIN_OVERRIDE_KEY`, and `GATEWAY_APP_CREDENTIALS`. Use distinct values from staging everywhere. The server fails closed before listening until all required values are present, so a crash-looping service at this stage is the expected activation gate, not a defect.
+
+Then, in order: verify public health returns HTTP 200 with `Cache-Control: no-store`; confirm internal diagnostics with `x-health-token`; run an authenticated reconcile dry run; complete the Render custom-domain flow and DNS for `bounty.sunshade.icu`; only then wire production callers (`BOUNTY_ENGINE_URL` + `BOUNTY_ENGINE_API_KEY` = `MINT_SERVICE_SECRET` in the tracker) and re-enable the production cron trigger on the mint-outbox-scheduler worker.
+
+---
+
 ## 6. Render Staging Activation Checklist
 
 The canonical infrastructure blueprint is `render.yaml` at the repository root. It builds `docker/minting-service.Dockerfile`, attaches `bounty-stag.sunshade.icu`, and keeps every secret as `sync: false` so no credential enters git.
