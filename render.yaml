@@ -1,6 +1,7 @@
 services:
   - type: web
     name: sunshade-minting-service-stag
+    branch: staging
     runtime: docker
     dockerfilePath: ./docker/minting-service.Dockerfile
     dockerContext: .
@@ -33,6 +34,7 @@ services:
         sync: false
   - type: web
     name: sunshade-minting-service
+    branch: main
     runtime: docker
     dockerfilePath: ./docker/minting-service.Dockerfile
     dockerContext: .
