@@ -31,3 +31,35 @@ services:
         sync: false
       - key: GATEWAY_APP_CREDENTIALS
         sync: false
+  - type: web
+    name: sunshade-minting-service
+    runtime: docker
+    dockerfilePath: ./docker/minting-service.Dockerfile
+    dockerContext: .
+    plan: free
+    region: oregon
+    healthCheckPath: /api/v1/mint/health
+    domains:
+      - bounty.sunshade.icu
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4000"
+      - key: ENABLE_DIRECT_EXECUTION_MINT
+        value: "false"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: MINT_SERVICE_SECRET
+        sync: false
+      - key: INTERNAL_HEALTH_TOKEN
+        sync: false
+      - key: ADMIN_OVERRIDE_KEY
+        sync: false
+      - key: ENGINE_API_KEY
+        sync: false
+      - key: GATEWAY_APP_CREDENTIALS
+        sync: false
